@@ -24,6 +24,11 @@
       ::STEP::<i>/<n>::<app name>::<Install|Uninstall|Update|Repair>   (machine line)
       ::RESULT::<app name>::<OK|FAILED>                  (machine line)
       ::DONE::<overall exit code>                        (machine line)
+      ::ASK::<n>::<app name>                             (machine line)
+        A step failed because Windows Installer was busy with another
+        installation (1618). The front-end asks the tech whether to try
+        again and answers by writing "<n>:YES", "<n>:NO" or "<n>:AUTO"
+        (its 10-minute timer ran out) to "<LogFile>.retry".
     Machine lines (::) drive the UI's header/status; they are not
     rendered as log text. Everything else is for humans, colorized by
     level tag.
@@ -40,6 +45,9 @@
 .PARAMETER JobFile
     JSON job plan written by the UI:
       { "Interactive": false, "Steps": [ {"Name":"...","Action":"Install"} ] }
+    An Update step may carry "Version" (the exact version to go to) and
+    "VersionId" (the winget package id that version is published under);
+    without them an update goes to the newest version.
     A step may carry "Interactive": true (the row's wrench in the GUI),
     which shows the vendor's own installer window for THAT step; the
     top-level flag still forces every step interactive (kept for jobs
@@ -431,6 +439,9 @@ function Invoke-ProcessStep {
             $l = $parts[$i].Trim()
             if ($l -and $l -notmatch '[\u2580-\u259F]' -and $l -notmatch '^[\s\\|/\-]+$') {
                 Write-Log ("  > " + $l) $r.Level
+                # A child (winget) reporting that the installer IT ran
+                # hit the one-install-at-a-time lock.
+                if ($l -match 'exit code:?\s*1618\b' -or $l -match 'Another installation is already in progress') { $script:InstallerBusy = $true }
             }
         }
     }
@@ -453,6 +464,10 @@ function Invoke-ProcessStep {
         Start-Sleep -Seconds 1
     } else {
         $exitVal = $proc.ExitCode
+        # 1618 = ERROR_INSTALL_ALREADY_RUNNING (msiexec and most setup
+        # bundles); -1978334974 = winget's wrapper for the same thing.
+        # The step loop reads this flag to offer a retry.
+        if ($exitVal -in @(1618, -1978334974)) { $script:InstallerBusy = $true }
     }
 
     Start-Sleep -Milliseconds 300   # let the child's last buffered writes land
@@ -462,6 +477,72 @@ function Invoke-ProcessStep {
         Remove-Item -LiteralPath $r.Path -Force -ErrorAction SilentlyContinue
     }
     return $exitVal
+}
+
+function Test-MsiBusy {
+    # Is a Windows Installer transaction running right now? $true/$false,
+    # or $null when it cannot be told. Windows Installer holds the
+    # Global\_MSIExecute mutex for the length of an install.
+    try {
+        $m = $null
+        try { $m = [System.Threading.Mutex]::OpenExisting('Global\_MSIExecute') }
+        catch [System.Threading.WaitHandleCannotBeOpenedException] { return $false }
+        try {
+            $got = $false
+            try { $got = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+            if ($got) { $m.ReleaseMutex(); return $false }
+            return $true
+        } finally { $m.Close() }
+    } catch { return $null }
+}
+
+function Write-MsiHolders {
+    # Best effort: name the installer that is holding things up.
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='msiexec.exe'" -ErrorAction Stop |
+            Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '(?i)\s/V\s*$' -and $_.CommandLine -notmatch '(?i)-Embedding' })
+        foreach ($p in $procs) { Write-Log ("  Installer running now: " + $p.CommandLine.Trim()) 'WARN' }
+        if ($procs.Count -eq 0) { Write-Log "  No other installer command line is visible (it may be Windows Update or an install driven by a service)." 'WARN' }
+    } catch {}
+}
+
+$script:AskSeq = 0
+function Request-BusyRetry {
+    # Asks the front-end whether to try a step again after Windows
+    # Installer was busy. Returns YES, NO or AUTO (nobody answered).
+    param([string]$AppName, [string]$Action)
+    $script:AskSeq++
+    $id = $script:AskSeq
+    $ansFile = "$LogFile.retry"
+    Remove-Item -LiteralPath $ansFile -Force -ErrorAction SilentlyContinue
+    Write-Log "$AppName $Action could not run: Windows is busy with ANOTHER installation (code 1618), and only one can run at a time." 'WARN'
+    Write-MsiHolders
+    Write-Log "Try $AppName again? Waiting for an answer -- with none in 10 minutes it is tried again once." 'WARN'
+    Write-Machine "::ASK::${id}::$AppName"
+
+    # The front-end runs the 10-minute timer; this longer deadline only
+    # covers a front-end that has gone away.
+    $deadline = (Get-Date).AddSeconds(660)
+    $toldFree = $false
+    $n = 0
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 1
+        $n++
+        if (Test-Path -LiteralPath $ansFile) {
+            $txt = ''
+            try { $txt = [string](Get-Content -LiteralPath $ansFile -Raw) } catch {}
+            if ($txt -match "^\s*${id}:(YES|NO|AUTO)") {
+                $ans = $Matches[1]
+                Remove-Item -LiteralPath $ansFile -Force -ErrorAction SilentlyContinue
+                return $ans
+            }
+        }
+        if (-not $toldFree -and ($n % 10) -eq 0 -and (Test-MsiBusy) -eq $false) {
+            $toldFree = $true
+            Write-Log "Windows Installer now reports no installation in progress -- trying again should go through." 'SUCCESS'
+        }
+    }
+    return 'AUTO'
 }
 
 function Invoke-LoggedDownload {
@@ -590,7 +671,8 @@ function Invoke-EngineSpec {
     # entry from the manifest). Infra errors are logged and simply fall
     # through -- Invoke-AppAction's detection-based verification is the
     # single arbiter of success, so these returns carry no verdict.
-    param([hashtable]$App, [hashtable]$Spec, [string]$Action, [bool]$Interactive, [string]$Variant)
+    param([hashtable]$App, [hashtable]$Spec, [string]$Action, [bool]$Interactive, [string]$Variant,
+          [string]$TargetVersion, [string]$TargetId)
 
     switch ($Spec.Engine) {
 
@@ -616,11 +698,29 @@ function Invoke-EngineSpec {
             }
             $verb = switch ($Action) { 'Install' { 'install' } 'Repair' { 'install' } 'Update' { 'upgrade' } default { 'uninstall' } }
             $mode = if ($Interactive) { '--interactive' } else { '--silent' }
-            $wgArgs = @($verb, '--id', $Spec.Id, '-e', $mode, '--accept-source-agreements', '--disable-interactivity')
+            # A spec's Id may be a scriptblock that picks the package at
+            # run time (Node.js updates follow the installed major line).
+            $wgId = if ($Spec.Id -is [scriptblock]) { [string](& $Spec.Id) } else { [string]$Spec.Id }
+            if (-not $wgId) {
+                Write-Log "The manifest gave no winget package id for this step." 'ERROR'
+                $script:LastWingetCode = -1978335212
+                return
+            }
+            # An update can name the exact version to go to (the tech
+            # picked one from the row's dropdown), and the package id
+            # that version is published under when it is not the app's
+            # usual one (Node 24.x lives under OpenJS.NodeJS.24). No
+            # target = the newest version of the usual package.
+            if ($Action -eq 'Update' -and $TargetId) { $wgId = $TargetId }
+            $wgArgs = @($verb, '--id', $wgId, '-e', $mode, '--accept-source-agreements', '--disable-interactivity')
             if ($Action -eq 'Update') {
                 # --include-unknown: offer the upgrade even when winget
                 # cannot read the installed version from ARP.
                 $wgArgs += @('--accept-package-agreements', '--include-unknown')
+                if ($TargetVersion) {
+                    $wgArgs += @('--version', $TargetVersion)
+                    Write-Log "Target version chosen by the tech: $TargetVersion (package $wgId)."
+                }
             }
             if ($Action -in @('Install', 'Repair')) {
                 $wgArgs += @('--accept-package-agreements', '--source', 'winget')
@@ -661,21 +761,24 @@ function Invoke-EngineSpec {
             #      -- flag it so every later winget step this run skips
             #      straight to a clear failure instead of retrying.
             if ($code -in $script:WingetSourceErrorCodes -and -not (Test-IsSystem)) {
-                # Before climbing any repair rung: if this account is not
-                # the user signed in at the console, NOTHING below can
-                # help. winget's source data arrives as a per-user MSIX,
-                # and Windows refuses to register a package for an
-                # account without a logon session -- an account used
-                # only to elevate (a tech's separate admin account on a
-                # user's machine) hits AppX error 0x80073D19 'user was
-                # logged off' on every attempt (CONFIRMED on WSWA1ITG070
-                # via the AppxDeploymentServer log: astone elevating on
-                # aaron.stone's session).
+                # Before climbing any repair rung: a source error on an
+                # account that is NOT the console user has a known cause
+                # the rungs below cannot fix. winget's source data is a
+                # per-user MSIX, and on WSWA1ITG070 Windows refused to
+                # register it for the elevation-only admin account (AppX
+                # error 0x80073D19 'user was logged off', seen in the
+                # AppxDeploymentServer log) -- every rung failed.
+                # What fixed it: signing in to the machine as that
+                # account ONCE. After that winget worked for it from an
+                # elevated prompt with no session of its own, across a
+                # reboot, and its source kept refreshing (confirmed a
+                # week later). So the advice is one sign-in, not a
+                # standing limitation.
                 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
                 $console = Get-InteractiveUser
                 if ($console -and $who -and ($console -ne $who)) {
                     $script:WingetSourceDead = $true
-                    $script:WingetDeadReason = "winget cannot work for '$who' on this machine because that account is not the signed-in user ('$console') -- Windows refuses to register winget's per-user source data for an account without a logon session. This is how Windows works, not a fault to repair. Options: sign in to this machine as $who and rerun, or use the non-winget install methods (MSI/ODT/share-based apps are unaffected)."
+                    $script:WingetDeadReason = "winget's source data is not usable for '$who' on this machine, and that account is not the signed-in user ('$console'). This has been seen when the account has never signed in to the machine: Windows will not set up winget's per-user data for it. Fix: sign in to this machine as $who once (Switch User is enough), then rerun -- after that one sign-in, winget keeps working for it from an elevated prompt. The non-winget install methods (MSI/ODT/share-based apps) are unaffected."
                     Write-Log $script:WingetDeadReason 'ERROR'
                     $script:LastWingetCode = $code
                     return
@@ -781,6 +884,33 @@ function Invoke-EngineSpec {
                         Write-Log "The source reset fixed winget on this machine." 'SUCCESS'
                     }
                 }
+            }
+
+            # 'winget upgrade' can only update what winget manages to
+            # CORRELATE with the package id, and that matching is not
+            # reliable: several ids can share one installer (CONFIRMED on
+            # WSWA1ITG070: Node.js 24 is plainly installed, yet 'upgrade
+            # --id OpenJS.NodeJS.LTS' answered 'No installed package
+            # found' -- the same Node build is also published under the
+            # OpenJS.NodeJS and versioned ids, and winget filed the
+            # installed copy under one of those). This tool's own
+            # detection already proved the app is installed (an Update
+            # step is skipped otherwise), so do what the update means:
+            # install the current version of the SAME package over the
+            # top. Same engine, same source, same package -- only the
+            # verb differs.
+            if ($Action -eq 'Update' -and $code -eq -1978335212) {
+                Write-Log "winget could not match the installed copy to '$wgId' (several package ids can share one installer). Installing the current version of that package over the top instead." 'WARN'
+                $otArgs = @('install', '--id', $wgId, '-e', $mode, '--accept-source-agreements', '--accept-package-agreements', '--source', 'winget')
+                if (-not $Interactive) { $otArgs += '--disable-interactivity' }
+                if ($TargetVersion) { $otArgs += @('--version', $TargetVersion) }
+                if (-not ($Spec.ContainsKey('MachineScope') -and -not $Spec.MachineScope)) {
+                    $otArgs += @('--scope', 'machine')
+                }
+                $code = Invoke-ProcessStep -FilePath $winget -Arguments ($otArgs -join ' ')
+                if ($null -ne $code) { Write-Log "winget install exit code: $code" }
+                $hint = if ($null -ne $code) { Get-WingetErrorHint -Code $code } else { $null }
+                if ($hint) { Write-Log "winget: $hint" 'WARN' }
             }
             $script:LastWingetCode = $code
 
@@ -969,6 +1099,7 @@ function Invoke-EngineSpec {
                 Log         = ${function:Write-Log}
                 Variant     = $Variant
                 Action      = $Action   # 'Repair' re-runs an Install script; scripts may branch on this if they ever need to
+                Version     = $TargetVersion   # the exact version the tech picked for an update, or '' for the newest
             }
             try { & $Spec.Script $context } catch {
                 Write-Log "Custom action threw: $($_.Exception.Message)" 'ERROR'
@@ -983,14 +1114,23 @@ function Invoke-EngineSpec {
 
 function Invoke-AppAction {
     # Returns $true on success. Detection (not any exit code) decides.
-    param([hashtable]$App, [string]$Action, [bool]$Interactive, [string]$Variant)
+    param([hashtable]$App, [string]$Action, [bool]$Interactive, [string]$Variant,
+          [string]$TargetVersion, [string]$TargetId)
 
     $spec = if ($Action -eq 'Update') {
         # An explicit Update spec wins; otherwise a Winget-installed app
         # updates through winget upgrade with its install Id. Anything
         # else is not update-managed (the UI filters those out already).
         if ($App.ContainsKey('Update')) { $App.Update }
-        elseif ($App.Install -and $App.Install.Engine -eq 'Winget') { @{ Engine = 'Winget'; Id = $App.Install.Id } }
+        elseif ($App.Install -and $App.Install.Engine -eq 'Winget') {
+            # Carry the install spec's scope choice: the update may have
+            # to fall back to an over-the-top install (see the Winget
+            # engine), which must not ask for machine scope on a package
+            # that has no machine-wide installer.
+            $derived = @{ Engine = 'Winget'; Id = $App.Install.Id }
+            if ($App.Install.ContainsKey('MachineScope')) { $derived.MachineScope = $App.Install.MachineScope }
+            $derived
+        }
         else { $null }
     } elseif ($Action -eq 'Repair') {
         # Repair = re-run the app's INSTALL method over the existing
@@ -1006,7 +1146,28 @@ function Invoke-AppAction {
         return $false
     }
 
-    Invoke-EngineSpec -App $App -Spec $spec -Action $Action -Interactive $Interactive -Variant $Variant
+    # For an update, read the installed version before and after: the
+    # log then says what actually changed instead of leaving the tech
+    # to infer it from winget's output.
+    $verBefore = $null
+    if ($Action -eq 'Update') {
+        try { Update-ArpCache; $verBefore = Get-AppInstalledVersion -App $App } catch {}
+        if ($verBefore) { Write-Log "Installed version before the update: $verBefore" }
+    }
+
+    Invoke-EngineSpec -App $App -Spec $spec -Action $Action -Interactive $Interactive -Variant $Variant -TargetVersion $TargetVersion -TargetId $TargetId
+
+    if ($Action -eq 'Update') {
+        $verAfter = $null
+        try { Update-ArpCache; $verAfter = Get-AppInstalledVersion -App $App } catch {}
+        if ($verBefore -and $verAfter) {
+            if ($verAfter -ne $verBefore) {
+                Write-Log "Version changed: $verBefore -> $verAfter" 'SUCCESS'
+            } else {
+                Write-Log "Version is unchanged at $verAfter (nothing newer was applied, or the installer is still finishing)."
+            }
+        }
+    }
 
     # UPDATE needs more than the presence check below: detection can only
     # see 'still installed', which is true whether or not an update
@@ -1017,6 +1178,13 @@ function Invoke-AppAction {
     # changes, and installer exit codes lie (Logi's 1008-on-success).
     if ($Action -eq 'Update' -and $spec.Engine -eq 'Winget' -and $script:LastWingetCode -in $script:WingetNothingRanCodes) {
         Write-Log "$($App.Name) Update FAILED: winget could not check or apply the update at all (see above) -- the app was left untouched, not updated." 'ERROR'
+        return $false
+    }
+
+    # Same reasoning for a busy Windows Installer: the update or repair
+    # never ran, and 'still installed' would wrongly pass it.
+    if ($Action -in @('Update', 'Repair') -and $script:InstallerBusy) {
+        Write-Log "$($App.Name) $Action did not run: Windows Installer was busy with another installation -- the app was left as it was." 'ERROR'
         return $false
     }
 
@@ -1124,7 +1292,7 @@ $steps = @($job.Steps)
 $interactive = [bool]$job.Interactive
 
 Write-Log "=== AppsDeploy run starting on $env:COMPUTERNAME as $([Security.Principal.WindowsIdentity]::GetCurrent().Name) ==="
-Write-Log ("Plan: " + (($steps | ForEach-Object { "$($_.Action) $($_.Name)$(if ($_.Interactive) { ' (interactive)' })" }) -join '; '))
+Write-Log ("Plan: " + (($steps | ForEach-Object { "$($_.Action) $($_.Name)$(if ($_.Version) { ' to ' + $_.Version })$(if ($_.Interactive) { ' (interactive)' })" }) -join '; '))
 if ($interactive) { Write-Log "Interactive mode is ON for the whole job -- installer UIs will be shown instead of running silently." 'WARN' }
 
 $anyFailed = $false
@@ -1173,7 +1341,32 @@ foreach ($step in $steps) {
     if ($stepInteractive -and -not $interactive) {
         Write-Log "This step runs INTERACTIVE -- the vendor's own installer window will be shown." 'WARN'
     }
-    $ok = Invoke-AppAction -App $app -Action $step.Action -Interactive:$stepInteractive -Variant ([string]$step.Variant)
+    # A step that fails because Windows Installer was busy with another
+    # installation is offered again rather than just failed: the tech
+    # answers when the other install is done. An unanswered prompt
+    # retries once on its own; a second busy failure after that ends it.
+    $autoRetried = $false
+    while ($true) {
+        $script:InstallerBusy = $false
+        $ok = Invoke-AppAction -App $app -Action $step.Action -Interactive:$stepInteractive -Variant ([string]$step.Variant) -TargetVersion ([string]$step.Version) -TargetId ([string]$step.VersionId)
+        if ($ok -or -not $script:InstallerBusy) { break }
+        if ($autoRetried) {
+            Write-Log "Windows Installer was still busy on the unattended retry -- leaving $($app.Name) as failed. Run it again from the menu once the other installation is done." 'ERROR'
+            break
+        }
+        $answer = Request-BusyRetry -AppName $step.Name -Action $step.Action
+        if ($answer -eq 'NO') {
+            Write-Log "Not trying $($app.Name) again (answered No)." 'WARN'
+            break
+        }
+        if ($answer -eq 'AUTO') {
+            $autoRetried = $true
+            Write-Log "No answer in 10 minutes -- trying $($app.Name) again once." 'WARN'
+        } else {
+            Write-Log "Trying $($app.Name) again (answered Yes)."
+        }
+        Write-Machine "::STEP::$i/$($steps.Count)::$($step.Name)::$($step.Action)"
+    }
     Write-Machine "::RESULT::$($step.Name)::$(if ($ok) { 'OK' } else { 'FAILED' })"
     if (-not $ok) { $anyFailed = $true }
 }

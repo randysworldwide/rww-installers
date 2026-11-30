@@ -544,6 +544,12 @@ $script:AeroResources
                         <Button x:Name="BtnMoreYes" Style="{StaticResource AeroPrimaryButton}" Content="Yes" MinWidth="80" Margin="0,0,10,0"/>
                         <Button x:Name="BtnMoreNo" Style="{StaticResource AeroButton}" Content="No" MinWidth="80"/>
                     </StackPanel>
+                    <StackPanel Grid.Column="2" x:Name="RetryPanel" Orientation="Horizontal" Visibility="Collapsed" VerticalAlignment="Center" Margin="14,0,0,0">
+                        <TextBlock x:Name="RetryCdText" FontSize="12" Foreground="#FF1C6FAE" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                        <TextBlock x:Name="RetryText" Text="Try again?" FontSize="13" FontWeight="SemiBold" Foreground="#FF0B3B5E" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <Button x:Name="BtnRetryYes" Style="{StaticResource AeroPrimaryButton}" Content="Yes" MinWidth="80" Margin="0,0,10,0"/>
+                        <Button x:Name="BtnRetryNo" Style="{StaticResource AeroButton}" Content="No" MinWidth="80"/>
+                    </StackPanel>
                 </Grid>
             </Border>
         </Grid>
@@ -590,6 +596,11 @@ $script:AeroResources
     $btnMoreNo     = $win.FindName('BtnMoreNo')
     $statusText    = $win.FindName('StatusText')
     $pulseDot      = $win.FindName('PulseDot')
+    $retryPanel    = $win.FindName('RetryPanel')
+    $retryCdText   = $win.FindName('RetryCdText')
+    $retryText     = $win.FindName('RetryText')
+    $btnRetryYes   = $win.FindName('BtnRetryYes')
+    $btnRetryNo    = $win.FindName('BtnRetryNo')
 
     # Liveness dot: cycles blue/grey/green while the run is active, solid
     # green on success, solid red on failure. This is a pure UI-process
@@ -650,7 +661,36 @@ $script:AeroResources
         ExitSeenAt    = $null
         RunStart      = (Get-Date)
         LastOutputAt  = (Get-Date)
+        AskId         = 0
+        AskRemaining  = 0
     }
+
+    # "Another installation is in progress -- try again?" The worker asks
+    # with an ::ASK:: line and waits; the answer goes back as a small
+    # file next to the log. Inline bar, not a modal dialog, for the same
+    # reason as the completion bar: the log stays selectable. Ten minutes
+    # of no answer tells the worker to try once on its own (AUTO).
+    $askTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $askTimer.Interval = [TimeSpan]::FromSeconds(1)
+    $answerAsk = {
+        param([string]$Answer)
+        $askTimer.Stop()
+        $retryPanel.Visibility = 'Collapsed'
+        if ($state.AskId -gt 0) {
+            try { Set-Content -LiteralPath ($logFile + '.retry') -Value ('{0}:{1}' -f $state.AskId, $Answer) -Encoding ASCII } catch {}
+            $state.AskId = 0
+        }
+    }
+    $askTimer.Add_Tick({
+        $state.AskRemaining--
+        if ($state.AskRemaining -le 0) {
+            & $answerAsk 'AUTO'
+        } else {
+            $retryCdText.Text = ('Trying again automatically in {0}:{1:00}' -f [int][math]::Floor($state.AskRemaining / 60), ($state.AskRemaining % 60))
+        }
+    }.GetNewClosure())
+    $btnRetryYes.Add_Click({ & $answerAsk 'YES' }.GetNewClosure())
+    $btnRetryNo.Add_Click({ & $answerAsk 'NO' }.GetNewClosure())
 
     $appendLine = {
         param([string]$line)
@@ -669,6 +709,16 @@ $script:AeroResources
         if ($line -match '^::DONE::(\d+)$') {
             $state.Done = $true
             $state.DoneCode = [int]$Matches[1]
+            return
+        }
+        if ($line -match '^::ASK::(\d+)::(.+)$') {
+            $state.AskId = [int]$Matches[1]
+            $state.AskRemaining = 600
+            $header.Text = 'Waiting: another installation is in progress'
+            $retryText.Text = "Try $($Matches[2]) again?"
+            $retryCdText.Text = 'Trying again automatically in 10:00'
+            $retryPanel.Visibility = 'Visible'
+            $askTimer.Start()
             return
         }
         $brushKey = 'INFO'
@@ -753,6 +803,7 @@ $script:AeroResources
         # Normal completion path (::DONE:: seen, or worker died).
         if ($state.Finished) { return }
         $state.Finished = $true
+        $askTimer.Stop(); $retryPanel.Visibility = 'Collapsed'; $state.AskId = 0
         $header.Text = if ($state.DoneCode -eq 0) { 'All changes completed successfully.' } else { 'Finished with failures -- review the log above.' }
         $sub.Text = "$($state.OkCount) succeeded, $($state.FailCount) failed"
         $footer.Text = "Full log: $logFile"
@@ -838,6 +889,7 @@ $script:AeroResources
         if (-not $sure) { return }
 
         $state.Cancelled = $true
+        $askTimer.Stop(); $retryPanel.Visibility = 'Collapsed'; $state.AskId = 0
         $header.Text = 'Cancelling...'
         $sub.Text = 'Stopping the current step and cleaning up'
         $footer.Text = "Full log: $logFile"
@@ -935,8 +987,7 @@ $script:AeroResources
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <Button Grid.Column="1" x:Name="BtnUpdate" Style="{StaticResource AeroButton}" Content="Update installed apps"
-                            ToolTip="Checks every installed, winget-managed app in this menu for a newer version and applies any found. Apps that manage their own updates (e.g. Chrome) are skipped."/>
+                    <TextBlock Grid.Column="1" x:Name="VerText" FontSize="11.5" Foreground="#FF7A8FA3" VerticalAlignment="Center"/>
                     <TextBlock Grid.Column="2" x:Name="IdleText" FontSize="12" Foreground="#FF1C6FAE" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,14,0"/>
                     <Button Grid.Column="3" x:Name="BtnQuit" Style="{StaticResource AeroButton}" Content="Cancel" MinWidth="100" Margin="0,0,10,0"/>
                     <Button Grid.Column="4" x:Name="BtnProceed" Style="{StaticResource AeroPrimaryButton}" Content="Proceed" MinWidth="130"/>
@@ -997,6 +1048,115 @@ $script:AeroResources
     $pendingLabels = @{}
     $wrenchQueue   = @{}   # app name -> $true while the row's wrench is lit (run interactively / repair)
     $wrenchButtons = @{}
+    # Per-row Update toggle (replaced the old 'Update installed apps'
+    # button -- Aaron's call after using the tool on a remote machine:
+    # updating should be chosen app by app, like repair).
+    $updateQueue   = @{}   # app name -> $true while the row's Update toggle is lit
+    $updateButtons = @{}
+    # Versions, shown on every row so a tech can judge at a glance:
+    # installed (read locally at scan time) and latest (from winget's
+    # published index, fetched on a background thread).
+    $verLabels     = @{}   # app name -> the 'latest ...' TextBlock
+    $installedVer  = @{}   # app name -> installed version string or $null
+    $latestVer     = @{}   # winget package id -> newest published version
+    $latestState   = @{ Ps = $null; Async = $null }
+    $verText       = $win.FindName('VerText')
+    $arrow         = [string][char]0x2192   # built at runtime: this file stays pure ASCII
+
+    # Update-target dropdown (Aaron's call: an update goes to the NEWEST
+    # version by default, but the tech can pick any newer version to
+    # stop at). It appears on a row when its Update toggle is lit, and
+    # its list is fetched from winget on a background thread the first
+    # time -- 'Latest' is selectable immediately either way.
+    $verCombos     = @{}   # app name -> the row's version ComboBox
+    $verChoices    = @{}   # app name -> every newer version winget publishes (@{ Version; Id })
+    $verShown      = @{}   # app name -> the entries listed after 'Latest', in dropdown order
+    $verListState  = @{}   # app name -> 'none' | 'loading' | 'done' | 'failed'
+    $verListNote   = @{}   # app name -> why the list could not be loaded
+    $updateTarget  = @{}   # app name -> the chosen @{ Version; Id }, or $null for Latest
+    $verJobs       = @{}   # app name -> @{ Ps; Async } while its list loads
+    $verListScript = "param([string[]]`$Ids)`nfunction Get-WingetVersionList {`n" + ${function:Get-WingetVersionList}.ToString() + "`n}`nGet-WingetVersionList -Ids `$Ids"
+
+    # (Re)builds one row's dropdown: 'Latest (x)' first, then the other
+    # newer versions, newest first. Always leaves 'Latest' selected.
+    $fillVerCombo = {
+        param($n)
+        $combo = $verCombos[$n]
+        if (-not $combo) { return }
+        $fApp = $appsAll | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+        $fId = if ($fApp) { Get-AppLatestId $fApp } else { $null }
+        $fLatest = if ($fId) { [string]$latestVer[$fId] } else { '' }
+        $shown = @(@($verChoices[$n]) | Where-Object { $_ -and ([string]$_.Version -ne $fLatest) })
+        $verShown[$n] = $shown
+        $combo.Tag = 'filling'   # tells the SelectionChanged handler to stand down
+        $combo.Items.Clear()
+        [void]$combo.Items.Add($(if ($fLatest) { "Latest ($fLatest)" } else { 'Latest' }))
+        if ($verListState[$n] -eq 'loading') {
+            [void]$combo.Items.Add('(loading other versions...)')
+        } else {
+            foreach ($c in $shown) { [void]$combo.Items.Add([string]$c.Version) }
+        }
+        $combo.SelectedIndex = 0
+        $combo.ToolTip = if ($verListState[$n] -eq 'failed') {
+            "Only 'Latest' is offered here -- the version list could not be loaded: " + [string]$verListNote[$n]
+        } else {
+            'Which version this update goes to. Latest is the default; pick another to stop at a specific newer version.'
+        }
+        $combo.Tag = $null
+        $updateTarget[$n] = $null
+    }
+
+    $verJobTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $verJobTimer.Interval = [TimeSpan]::FromMilliseconds(300)
+    $verJobTimer.Add_Tick({
+        foreach ($n in @($verJobs.Keys)) {
+            $job = $verJobs[$n]
+            if (-not $job.Async.IsCompleted) { continue }
+            $r = $null
+            try {
+                $out = @($job.Ps.EndInvoke($job.Async))
+                if ($out.Count -gt 0) { $r = $out[$out.Count - 1] }
+            } catch { $r = @{ '__status' = 'failed'; '__detail' = $_.Exception.Message; 'Versions' = @() } }
+            try { $job.Ps.Dispose() } catch {}
+            $verJobs.Remove($n)
+            if (-not ($r -is [hashtable])) { $r = @{ '__status' = 'failed'; '__detail' = 'the lookup returned nothing'; 'Versions' = @() } }
+            if ($r['__status'] -eq 'ok') {
+                $verChoices[$n] = @(Select-UpgradeChoices -Versions $r['Versions'] -InstalledVersion ([string]$installedVer[$n]))
+                $verListState[$n] = 'done'
+            } else {
+                $verChoices[$n] = @()
+                $verListState[$n] = 'failed'
+                $verListNote[$n] = [string]$r['__detail']
+            }
+            & $fillVerCombo $n
+        }
+        if ($verJobs.Count -eq 0) { $verJobTimer.Stop() }
+    }.GetNewClosure())
+
+    # Starts the one-time version-list fetch for a row (called when its
+    # Update toggle is first lit). Returns at once; the timer above
+    # fills the dropdown when winget answers.
+    $startVersionList = {
+        param($n)
+        if ($verListState[$n] -and $verListState[$n] -ne 'none') { return }
+        $sApp = $appsAll | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+        $sIds = if ($sApp) { @(Get-AppVersionSourceIds $sApp) } else { @() }
+        if ($sIds.Count -eq 0) {
+            $verListState[$n] = 'done'
+        } else {
+            try {
+                $ps = [powershell]::Create()
+                [void]$ps.AddScript($verListScript).AddArgument($sIds)
+                $verJobs[$n] = @{ Ps = $ps; Async = $ps.BeginInvoke() }
+                $verListState[$n] = 'loading'
+                $verJobTimer.Start()
+            } catch {
+                $verListState[$n] = 'failed'
+                $verListNote[$n] = $_.Exception.Message
+            }
+        }
+        & $fillVerCombo $n
+    }
     # The wrench-and-gear icon, as WPF Path geometry (same grammar as SVG
     # path data; F1 = nonzero fill so the ring and jaw cutout subpaths,
     # wound the other way, read as holes while the wrench may overlap).
@@ -1063,14 +1223,19 @@ $script:AeroResources
                 $shareTb.VerticalAlignment = 'Center'
                 [void]$sp.Children.Add($shareTb)
             }
-            [void]$sp.Children.Add($stateTb); [void]$sp.Children.Add($pendingTb)
+            # Latest-version label: sits right after '(installed 1.2.3)'
+            # and turns amber when a newer version is published.
+            $verTb = New-Object System.Windows.Controls.TextBlock
+            $verTb.FontSize = 11.5
+            $verTb.VerticalAlignment = 'Center'
+            [void]$sp.Children.Add($stateTb); [void]$sp.Children.Add($verTb); [void]$sp.Children.Add($pendingTb)
             $cb.Content = $sp
             if ($app.Notes) { $cb.ToolTip = $app.Notes }
-            # Every row is a grid: the checkbox stretches, a small Repair
-            # toggle sits at the right edge, and apps with Variants get
-            # their dropdown on the far right.
+            # Every row is a grid: the checkbox stretches; then, right-
+            # aligned, any variant dropdown, the Update toggle, and the
+            # wrench at the far right edge.
             $rowGrid = New-Object System.Windows.Controls.Grid
-            foreach ($w in @('*', 'Auto', 'Auto')) {
+            foreach ($w in @('*', 'Auto', 'Auto', 'Auto', 'Auto')) {
                 $cd = New-Object System.Windows.Controls.ColumnDefinition
                 $cd.Width = $w
                 [void]$rowGrid.ColumnDefinitions.Add($cd)
@@ -1102,10 +1267,42 @@ $script:AeroResources
             $repBtn.Visibility = 'Collapsed'
             $repBtn.ToolTip = "Use the vendor's own installer window for this app instead of running silently. On an app that is installed and staying installed, this queues a REPAIR -- the vendor's setup opens so you can choose Repair/Modify."
             # The wrench always sits at the FAR RIGHT edge of the row
-            # (Aaron's layout call); any variant dropdown goes inboard
-            # of it, in the middle Auto column.
-            [System.Windows.Controls.Grid]::SetColumn($repBtn, 2)
+            # (Aaron's layout call); the Update toggle sits right next
+            # to it, and any variant dropdown goes inboard of both.
+            [System.Windows.Controls.Grid]::SetColumn($repBtn, 4)
             [void]$rowGrid.Children.Add($repBtn)
+
+            # Update toggle: queues an update of THIS app for Proceed.
+            # Shown only where it can do something -- the app is
+            # installed, staying installed, and update-managed by this
+            # tool (winget-installed, or an explicit Update spec). A
+            # word for now; Aaron may swap in an icon later.
+            $canUpdate = Test-AppUpdatable $app
+            $updBtn = New-Object System.Windows.Controls.Primitives.ToggleButton
+            $updBtn.Content = 'Update'
+            $updBtn.FontSize = 11.5
+            $updBtn.Style = $win.FindResource('AeroToggle')
+            $updBtn.Padding = '9,3'
+            $updBtn.Margin = '10,2,0,2'
+            $updBtn.VerticalAlignment = 'Center'
+            $updBtn.Visibility = 'Collapsed'
+            $updBtn.ToolTip = "Queues an update of this app to the newest version (or to the version you pick in the dropdown that appears). Light the wrench as well to see the vendor's installer window while it updates."
+            [System.Windows.Controls.Grid]::SetColumn($updBtn, 3)
+            [void]$rowGrid.Children.Add($updBtn)
+
+            # Update-target dropdown: appears beside the Update toggle
+            # while it is lit. 'Latest' until the tech picks otherwise.
+            $verCombo = New-Object System.Windows.Controls.ComboBox
+            $verCombo.MinWidth = 138
+            $verCombo.FontSize = 11.5
+            $verCombo.Margin = '10,2,0,2'
+            $verCombo.VerticalAlignment = 'Center'
+            $verCombo.Visibility = 'Collapsed'
+            [void]$verCombo.Items.Add('Latest')
+            $verCombo.SelectedIndex = 0
+            [System.Windows.Controls.Grid]::SetColumn($verCombo, 2)
+            [void]$rowGrid.Children.Add($verCombo)
+            $verCombos[$app.Name] = $verCombo
 
             if ($app.ContainsKey('Variants')) {
                 # Variant dropdown (e.g. which Automate SITE installer to
@@ -1133,6 +1330,8 @@ $script:AeroResources
             $stateLabels[$app.Name]   = $stateTb
             $pendingLabels[$app.Name] = $pendingTb
             $wrenchButtons[$app.Name] = $repBtn
+            $updateButtons[$app.Name] = $updBtn
+            $verLabels[$app.Name]     = $verTb
 
             # Locals for the closure (GetNewClosure captures per-iteration
             # copies -- exactly what a loop needs; and no $script: refs,
@@ -1153,13 +1352,37 @@ $script:AeroResources
                     $wrenchQueue[$appName] = $false
                     if ($repBtn.IsChecked) { $repBtn.IsChecked = $false }   # re-fires this handler once, harmlessly
                 }
+                # The Update toggle only makes sense for an app that is
+                # installed and STAYING installed; unchecking the box
+                # (an uninstall) hides and clears it.
+                if ($canUpdate -and $have -and $want) {
+                    $updBtn.Visibility = 'Visible'
+                } else {
+                    $updBtn.Visibility = 'Collapsed'
+                    $updateQueue[$appName] = $false
+                    if ($updBtn.IsChecked) { $updBtn.IsChecked = $false }   # re-fires this handler once, harmlessly
+                }
                 $wrench = [bool]$wrenchQueue[$appName]
+                $upd = [bool]$updateQueue[$appName]
+                $verCombo.Visibility = if ($upd -and $canUpdate -and $have -and $want) { 'Visible' } else { 'Collapsed' }
+                # While the dropdown is showing it already names the
+                # version, so the 'x available' label steps aside -- with
+                # both on the row the pending text was cut off (seen on
+                # screen: '(will be UPDATE').
+                $verTb.Visibility = if ($verCombo.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' }
                 if ($want -and -not $have) {
                     $pendingTb.Text = if ($wrench) { '  (will be INSTALLED - vendor window shown)' } else { '  (will be INSTALLED)' }
                     $pendingTb.Foreground = '#FF1565C0'
                 } elseif (-not $want -and $have) {
                     $pendingTb.Text = if ($wrench) { '  (will be UNINSTALLED - vendor window shown)' } else { '  (will be UNINSTALLED)' }
                     $pendingTb.Foreground = '#FFC62828'
+                } elseif ($want -and $have -and $upd) {
+                    # Update + wrench = an update with the vendor window
+                    # shown; the wrench alone (below) is a repair.
+                    $tgt = $updateTarget[$appName]
+                    $toTxt = if ($tgt) { ' to ' + [string]$tgt.Version } else { '' }
+                    $pendingTb.Text = if ($wrench) { "  (will be UPDATED$toTxt - vendor window shown)" } else { "  (will be UPDATED$toTxt)" }
+                    $pendingTb.Foreground = '#FF00796B'
                 } elseif ($want -and $have -and $wrench) {
                     $pendingTb.Text = '  (will be REPAIRED - vendor window shown)'
                     $pendingTb.Foreground = '#FFB26A00'
@@ -1177,6 +1400,146 @@ $script:AeroResources
                 $wrenchQueue[$appName] = $false
                 & $pendingHandler
             }.GetNewClosure())
+            $updBtn.Add_Checked({
+                $updateQueue[$appName] = $true
+                & $startVersionList $appName   # first time: fetch the list in the background
+                & $pendingHandler
+            }.GetNewClosure())
+            $updBtn.Add_Unchecked({
+                $updateQueue[$appName] = $false
+                # Un-queueing forgets the chosen target: back to Latest.
+                $updateTarget[$appName] = $null
+                if ($verCombo.SelectedIndex -ne 0) {
+                    $verCombo.Tag = 'filling'; $verCombo.SelectedIndex = 0; $verCombo.Tag = $null
+                }
+                & $pendingHandler
+            }.GetNewClosure())
+            $verCombo.Add_SelectionChanged({
+                if ($verCombo.Tag -eq 'filling') { return }
+                $idx = $verCombo.SelectedIndex
+                $list = @($verShown[$appName] | Where-Object { $_ })
+                if ($idx -ge 1 -and $verListState[$appName] -ne 'loading' -and ($idx - 1) -lt $list.Count) {
+                    $updateTarget[$appName] = $list[$idx - 1]
+                } else {
+                    # 'Latest', or the 'loading...' placeholder (which
+                    # is not a choice -- snap back to Latest).
+                    $updateTarget[$appName] = $null
+                    if ($idx -gt 0) { $verCombo.Tag = 'filling'; $verCombo.SelectedIndex = 0; $verCombo.Tag = $null }
+                }
+                & $pendingHandler
+            }.GetNewClosure())
+        }
+    }
+
+    # Fills every row's version text from what is known right now:
+    # '(installed 24.08)' plus, once the latest-version lookup has
+    # answered, 'latest 25.01' -- amber and flagged when it is newer than
+    # what is installed. Plain scriptblock: called after each scan and
+    # again when the background lookup completes.
+    $refreshVersions = {
+        foreach ($app in $appsAll) {
+            $name = $app.Name
+            $have = [bool]$baseline[$name]
+            $iv = [string]$installedVer[$name]
+            $lbl = $stateLabels[$name]
+            if ($have) {
+                $lbl.Text = if ($iv) { "  (installed $iv)" } else { '  (installed)' }
+                $lbl.Foreground = '#FF2E7D32'
+            } else {
+                $lbl.Text = '  (not installed)'
+                $lbl.Foreground = '#FF8A8A8A'
+            }
+            $vt = $verLabels[$name]
+            $ub = $updateButtons[$name]
+            $lid = Get-AppLatestId $app
+            $lv = if ($lid) { [string]$latestVer[$lid] } else { '' }
+            $newer = $false
+            if (-not $lv) {
+                $vt.Text = ''
+            } elseif ($have -and $iv) {
+                $cmp = Compare-VersionLoose $iv $lv
+                if ($null -ne $cmp -and $cmp -lt 0) {
+                    $newer = $true
+                    $vt.Text = "  $arrow $lv available"
+                    $vt.Foreground = '#FFB26A00'
+                    $vt.FontWeight = 'SemiBold'
+                } elseif ($null -ne $cmp) {
+                    $vt.Text = '  (up to date)'
+                    $vt.Foreground = '#FF7A8FA3'
+                    $vt.FontWeight = 'Normal'
+                } else {
+                    $vt.Text = "  (latest $lv)"
+                    $vt.Foreground = '#FF7A8FA3'
+                    $vt.FontWeight = 'Normal'
+                }
+            } else {
+                $vt.Text = "  (latest $lv)"
+                $vt.Foreground = '#FF7A8FA3'
+                $vt.FontWeight = 'Normal'
+            }
+            # A newer version makes the row's Update toggle stand out.
+            $ub.FontWeight = if ($newer) { 'Bold' } else { 'Normal' }
+        }
+    }
+
+    # Latest-version lookup, off the UI thread: the window never waits on
+    # the network. A background runspace runs the manifest's
+    # self-contained Get-WingetLatestVersions; a timer polls for its
+    # result and then refreshes the labels. (Timer ticks doing light UI
+    # work are fine -- the rule is no dispatcher PUMPING in handlers.)
+    $latestScript = "param([string[]]`$Ids)`nfunction Get-WingetLatestVersions {`n" + ${function:Get-WingetLatestVersions}.ToString() + "`n}`nGet-WingetLatestVersions -Ids `$Ids"
+    $latestTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $latestTimer.Interval = [TimeSpan]::FromMilliseconds(300)
+    $latestTimer.Add_Tick({
+        if (-not $latestState.Async -or -not $latestState.Async.IsCompleted) { return }
+        $latestTimer.Stop()
+        $r = $null
+        try {
+            $out = @($latestState.Ps.EndInvoke($latestState.Async))
+            # No manual unwrapping: PowerShell sees through the PSObject
+            # wrapper on its own, and asking a wrapped hashtable for
+            # '.BaseObject' is read as a KEY lookup that returns $null
+            # (caught in testing -- it silently emptied the result).
+            if ($out.Count -gt 0) { $r = $out[$out.Count - 1] }
+        } catch { $r = @{ '__status' = 'failed'; '__detail' = $_.Exception.Message } }
+        try { $latestState.Ps.Dispose() } catch {}
+        $latestState.Ps = $null
+        $latestState.Async = $null
+        if (-not ($r -is [hashtable])) { $r = @{ '__status' = 'failed'; '__detail' = 'the lookup returned nothing' } }
+        if ($r['__status'] -ne 'failed') {
+            $latestVer.Clear()
+            foreach ($k in @($r.Keys)) { if ($k -notlike '__*') { $latestVer[$k] = $r[$k] } }
+        }
+        switch ($r['__status']) {
+            'ok'    { $verText.Text = 'Latest versions checked ' + (Get-Date).ToString('h:mm tt'); $verText.ToolTip = "Newest published versions, read from winget's source index." }
+            'stale' { $verText.Text = 'Latest versions: cached copy (refresh failed)'; $verText.ToolTip = [string]$r['__detail'] }
+            default { $verText.Text = 'Latest versions unavailable (hover for why)'; $verText.ToolTip = [string]$r['__detail'] }
+        }
+        & $refreshVersions
+        # Rows already queued for update, still on 'Latest': show the
+        # version number that 'Latest' now resolves to.
+        foreach ($qn in @($updateQueue.Keys)) {
+            if ($updateQueue[$qn] -and -not $updateTarget[$qn]) { & $fillVerCombo $qn }
+        }
+    }.GetNewClosure())
+    $startLatestLookup = {
+        if ($latestState.Ps) { return }   # one lookup at a time
+        # Ids are worked out fresh each time: an app's id can depend on
+        # what is installed (Node.js follows its installed major line).
+        $idsNow = @($appsAll | ForEach-Object { Get-AppLatestId $_ } | Where-Object { $_ } | Select-Object -Unique)
+        if ($idsNow.Count -eq 0) { return }
+        try {
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript($latestScript).AddArgument($idsNow)
+            $latestState.Ps = $ps
+            $latestState.Async = $ps.BeginInvoke()
+            $verText.Text = 'Checking latest versions...'
+            $verText.ToolTip = $null
+            $latestTimer.Start()
+        } catch {
+            $latestState.Ps = $null; $latestState.Async = $null
+            $verText.Text = 'Latest versions unavailable (hover for why)'
+            $verText.ToolTip = $_.Exception.Message
         }
     }
 
@@ -1200,14 +1563,25 @@ $script:AeroResources
         # pre-selection is stale -- reset the selector (its handler then
         # re-baselines the boxes, which the scan below re-fills anyway).
         if ($profileCombo.SelectedIndex -ne 0) { $profileCombo.SelectedIndex = 0 }
+        # One fresh read of Add/Remove Programs for every app's
+        # installed-version lookup in this scan.
+        try { Start-ScanCache } catch {}
         foreach ($app in $script:AppManifest) {
             $installed = $false
             try { $installed = [bool](& $app.Detect) } catch {}
             $baseline[$app.Name] = $installed
+            $installedVer[$app.Name] = if ($installed) { Get-AppInstalledVersion -App $app } else { $null }
             $checkboxes[$app.Name].IsChecked = $installed
-            $lbl = $stateLabels[$app.Name]
-            $lbl.Text = if ($installed) { '  (installed)' } else { '  (not installed)' }
-            $lbl.Foreground = if ($installed) { '#FF2E7D32' } else { '#FF8A8A8A' }
+            # Queued updates clear with the scan, like lit wrenches; the
+            # Update toggle shows on installed, update-managed rows.
+            $updateQueue[$app.Name] = $false
+            $updateTarget[$app.Name] = $null
+            $verListState[$app.Name] = 'none'   # refetched the next time Update is lit
+            $verChoices[$app.Name] = @()
+            $verCombos[$app.Name].Visibility = 'Collapsed'
+            $ub = $updateButtons[$app.Name]
+            if ($ub.IsChecked) { $ub.IsChecked = $false }
+            $ub.Visibility = if ($installed -and (Test-AppUpdatable $app)) { 'Visible' } else { 'Collapsed' }
             # A rescan clears every lit wrench (the world just changed
             # under them). The wrench shows wherever something could run
             # interactively; after a rescan box state = installed state,
@@ -1221,9 +1595,13 @@ $script:AeroResources
             # from before the run could otherwise survive a rescan.
             $pendingLabels[$app.Name].Text = ''
         }
+        # '(installed 1.2.3)' and the latest-version labels, from what is
+        # known now (the background lookup refreshes them again later).
+        & $refreshVersions
     }
     & $rescan
     & $restartIdle
+    & $startLatestLookup
 
     # Rescan with visible feedback, timer-phased: the click handler only
     # dims the list and swaps the button text, then RETURNS so WPF paints
@@ -1268,6 +1646,7 @@ $script:AeroResources
                 & $rescan
                 & $refreshVariants
                 & $restartIdle
+                & $startLatestLookup   # cheap: the index is cached for hours
             } catch {
                 [void][System.Windows.MessageBox]::Show("Rescan failed: $($_.Exception.Message)", 'RWW Apps Deploy', 'OK', 'Warning')
             }
@@ -1300,17 +1679,20 @@ $script:AeroResources
     $apps = @($script:AppManifest)
 
     $win.FindName('BtnProceed').Add_Click({
-        $installs = @(); $uninstalls = @(); $repairs = @(); $unchanged = 0
+        $installs = @(); $uninstalls = @(); $updates = @(); $repairs = @(); $unchanged = 0
         foreach ($app in $apps) {
             $want = [bool]$checkboxes[$app.Name].IsChecked
             $have = [bool]$baseline[$app.Name]
             if ($want -and -not $have)      { $installs   += $app.Name }
             elseif (-not $want -and $have)  { $uninstalls += $app.Name }
+            # Update wins over repair: Update + wrench means 'update,
+            # with the vendor window shown'; the wrench alone is a repair.
+            elseif ($want -and $have -and $updateQueue[$app.Name]) { $updates += $app.Name }
             elseif ($want -and $have -and $wrenchQueue[$app.Name]) { $repairs += $app.Name }
             else                            { $unchanged++ }
         }
-        if ($installs.Count -eq 0 -and $uninstalls.Count -eq 0 -and $repairs.Count -eq 0) {
-            [void](Show-AeroDialog -Title 'Nothing to do' -Buttons OK -Owner $win -Message "Every checkbox already matches this machine's current state and nothing is queued. Change a checkbox, or click an installed row's wrench to repair it with the vendor's own installer.")
+        if ($installs.Count -eq 0 -and $uninstalls.Count -eq 0 -and $updates.Count -eq 0 -and $repairs.Count -eq 0) {
+            [void](Show-AeroDialog -Title 'Nothing to do' -Buttons OK -Owner $win -Message "Every checkbox already matches this machine's current state and nothing is queued. Change a checkbox, click an installed row's Update button, or click its wrench to repair it with the vendor's own installer.")
             return
         }
 
@@ -1369,9 +1751,24 @@ $script:AeroResources
         $repairsDisplay = @(foreach ($n in $repairs) {
             if ($variantSelections.ContainsKey($n)) { '{0} ({1})' -f $n, $variantSelections[$n] } else { $n }
         })
+        # Updates show 'installed -> latest' when both are known, so
+        # the confirm says exactly what is about to change.
+        $updatesDisplay = @(foreach ($n in $updates) {
+            $d = $n
+            $uApp = $apps | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+            $uId = if ($uApp) { Get-AppLatestId $uApp } else { $null }
+            $uLatest = if ($uId) { [string]$latestVer[$uId] } else { '' }
+            # A version picked from the row's dropdown overrides Latest.
+            if ($updateTarget[$n]) { $uLatest = [string]$updateTarget[$n].Version }
+            $uHave = [string]$installedVer[$n]
+            if ($uHave -and $uLatest) { $d = '{0} ({1} {2} {3})' -f $n, $uHave, $arrow, $uLatest }
+            elseif ($uHave) { $d = '{0} ({1})' -f $n, $uHave }
+            if ($wrenchQueue[$n]) { $d + ' [vendor window]' } else { $d }
+        })
         $msg = "The following changes will be made:`n"
         if ($installs.Count   -gt 0) { $msg += "`nINSTALL:   " + ($installsDisplay -join ', ') }
         if ($uninstalls.Count -gt 0) { $msg += "`nUNINSTALL: " + ($uninstallsDisplay -join ', ') }
+        if ($updates.Count    -gt 0) { $msg += "`nUPDATE:    " + ($updatesDisplay -join ', ') }
         if ($repairs.Count    -gt 0) { $msg += "`nREPAIR:    " + ($repairsDisplay -join ', ') + ' (vendor window)' }
         $msg += "`n`nUnchanged: $unchanged app(s)."
         if ($shareNames.Count -gt 0) { $msg += "`n`nUses the installer share (may ask for credentials): " + ($shareNames -join ', ') }
@@ -1401,6 +1798,17 @@ $script:AeroResources
             if ($wrenchQueue[$n]) { $step.Interactive = $true }
             $steps += $step
         }
+        foreach ($n in $updates) {
+            $step = @{ Name = $n; Action = 'Update' }
+            if ($wrenchQueue[$n]) { $step.Interactive = $true }
+            # No target = newest version. A chosen one rides along with
+            # the package id it is published under.
+            if ($updateTarget[$n]) {
+                $step.Version = [string]$updateTarget[$n].Version
+                $step.VersionId = [string]$updateTarget[$n].Id
+            }
+            $steps += $step
+        }
         foreach ($n in $repairs) {
             $step = @{ Name = $n; Action = 'Repair'; Interactive = $true }
             if ($variantSelections.ContainsKey($n)) { $step.Variant = $variantSelections[$n] }
@@ -1412,37 +1820,6 @@ $script:AeroResources
         $outcome = Show-ProgressWindow -Plan $steps -OwnerWindow $win
         if ($outcome -eq 'repeat') {
             & $rescan   # the world changed; reflect it before the next pass
-            & $refreshVariants
-            & $restartIdle
-        } else {
-            $win.Close()
-        }
-    }.GetNewClosure())
-
-    $win.FindName('BtnUpdate').Add_Click({
-        # Update plan: every app that is currently installed AND is
-        # update-managed (an explicit Update spec, or a plain Winget
-        # install, which updates via 'winget upgrade' with the same Id).
-        $targets = @(); $skipped = @()
-        foreach ($app in $apps) {
-            if (-not [bool]$baseline[$app.Name]) { continue }
-            $updatable = $app.ContainsKey('Update') -or ($app.Install -and $app.Install.Engine -eq 'Winget')
-            if ($updatable) { $targets += $app.Name } else { $skipped += $app.Name }
-        }
-        if ($targets.Count -eq 0) {
-            [void](Show-AeroDialog -Title 'Nothing to update' -Buttons OK -Owner $win -Message 'No installed app in this menu is update-managed by this tool.')
-            return
-        }
-        $msg = "Check these installed apps for updates and apply any found?`n`n" + ($targets -join ', ')
-        if ($skipped.Count -gt 0) { $msg += "`n`nSkipped (they manage their own updates or are not winget-managed): " + ($skipped -join ', ') }
-        if (-not (Show-AeroDialog -Title 'Update installed apps' -Owner $win -Message $msg)) { return }
-        $steps = @()
-        foreach ($n in $targets) { $steps += @{ Name = $n; Action = 'Update' } }
-        $idleTimer.Stop()
-        $idleText.Text = ''
-        $outcome = Show-ProgressWindow -Plan $steps -OwnerWindow $win
-        if ($outcome -eq 'repeat') {
-            & $rescan
             & $refreshVariants
             & $restartIdle
         } else {
@@ -1595,6 +1972,31 @@ function Invoke-ConsoleRun {
                 }
                 if ($line -match '^::RESULT::') { continue }
                 if ($line -match '^::DONE::(\d+)$') { $done = $true; $doneCode = [int]$Matches[1]; continue }
+                if ($line -match '^::ASK::(\d+)::(.+)$') {
+                    # Another installation is in progress: ask whether to
+                    # try again. Y / N, or 10 minutes of nothing = AUTO
+                    # (the worker tries once on its own).
+                    $askId = $Matches[1]
+                    Write-Con ("  Try {0} again? Press Y when the other installation is done, N to skip it. (10 minutes with no answer = try again once.)" -f $Matches[2]) Yellow
+                    $ans = 'AUTO'
+                    $askEnd = (Get-Date).AddSeconds(600)
+                    try {
+                        while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+                        while ((Get-Date) -lt $askEnd) {
+                            if ([Console]::KeyAvailable) {
+                                $k = [Console]::ReadKey($true)
+                                if ($k.KeyChar -in @('y', 'Y')) { $ans = 'YES'; break }
+                                if ($k.KeyChar -in @('n', 'N')) { $ans = 'NO'; break }
+                            } else { Start-Sleep -Milliseconds 200 }
+                        }
+                    } catch {
+                        # No key polling on this console: plain prompt.
+                        $typed = (Read-Host '  Try again? (Y/n)').Trim()
+                        $ans = if ($typed -match '^(n|no)$') { 'NO' } else { 'YES' }
+                    }
+                    try { Set-Content -LiteralPath ($logFile + '.retry') -Value ('{0}:{1}' -f $askId, $ans) -Encoding ASCII } catch {}
+                    continue
+                }
                 $color = [ConsoleColor]::Gray
                 if ($line -match '^\[[^\]]+\]\s+\[(\w+)\]') {
                     $lvl = $Matches[1]
@@ -1623,6 +2025,10 @@ function Show-ConsoleMenu {
 
     $apps = @($script:AppManifest)
     $baseline = @{}; $selected = @{}; $variantSel = @{}; $repairSel = @{}
+    $updateSel = @{}   # app name -> $true while an update is queued
+    $updTarget = @{}   # app name -> chosen @{ Version; Id }, or $null for the newest
+    $instVer = @{}     # app name -> installed version
+    $latest = @{}      # winget package id -> newest published version
     foreach ($app in $apps) {
         if ($app.ContainsKey('Variants')) { $variantSel[$app.Name] = [string]$app.Variants.Default }
     }
@@ -1639,12 +2045,30 @@ function Show-ConsoleMenu {
 
     $rescanState = {
         Write-Con "Scanning installed state..." Cyan
+        try { Start-ScanCache } catch {}
         foreach ($app in $apps) {
             $inst = $false
             try { $inst = [bool](& $app.Detect) } catch {}
             $baseline[$app.Name] = $inst
             $selected[$app.Name] = $inst
             $repairSel[$app.Name] = $false
+            $updateSel[$app.Name] = $false
+            $updTarget[$app.Name] = $null
+            $instVer[$app.Name] = if ($inst) { Get-AppInstalledVersion -App $app } else { $null }
+        }
+        # Newest published versions, read from winget's index file (no
+        # winget client needed, so this works as SYSTEM too). The index
+        # is cached for hours, so repeat scans cost nothing.
+        $ids = @($apps | ForEach-Object { Get-AppLatestId $_ } | Where-Object { $_ } | Select-Object -Unique)
+        if ($ids.Count -gt 0) {
+            Write-Con "Checking latest versions..." Cyan
+            $lr = Get-WingetLatestVersions -Ids $ids
+            if ($lr['__status'] -ne 'failed') {
+                $latest.Clear()
+                foreach ($k in @($lr.Keys)) { if ($k -notlike '__*') { $latest[$k] = $lr[$k] } }
+            }
+            if ($lr['__status'] -eq 'failed') { Write-Con ("  Latest versions unavailable: " + $lr['__detail']) Yellow }
+            elseif ($lr['__status'] -eq 'stale') { Write-Con ("  Latest versions: " + $lr['__detail']) Yellow }
         }
     }
     & $rescanState
@@ -1660,50 +2084,78 @@ function Show-ConsoleMenu {
                 Write-Con ("  -- {0} --" -f $lastCat) Cyan
             }
             $mark  = if ($selected[$app.Name]) { '[X]' } else { '[ ]' }
-            $state = if ($baseline[$app.Name]) { '(installed)' } else { '(not installed)' }
+            $iv = [string]$instVer[$app.Name]
+            $state = if ($baseline[$app.Name]) { if ($iv) { "(installed $iv)" } else { '(installed)' } } else { '(not installed)' }
+            # Latest version beside it, flagged when newer than installed.
+            $lid = Get-AppLatestId $app
+            $lv = if ($lid) { [string]$latest[$lid] } else { '' }
+            if ($lv) {
+                $cmp = if ($baseline[$app.Name] -and $iv) { Compare-VersionLoose $iv $lv } else { $null }
+                if ($null -ne $cmp -and $cmp -lt 0) { $state += " -> $lv AVAILABLE" }
+                elseif ($null -ne $cmp) { $state += ' (up to date)' }
+                else { $state += " (latest $lv)" }
+            }
             $extra = ''
             if ($variantSel.ContainsKey($app.Name)) { $extra = ('  [{0}: {1}]' -f $app.Variants.Label, $variantSel[$app.Name]) }
             $pend = ''
             $col = [ConsoleColor]::Gray
             if ($selected[$app.Name] -and -not $baseline[$app.Name]) { $pend = '  << will be INSTALLED'; $col = [ConsoleColor]::Green }
             elseif (-not $selected[$app.Name] -and $baseline[$app.Name]) { $pend = '  << will be UNINSTALLED'; $col = [ConsoleColor]::Yellow }
+            elseif ($updateSel[$app.Name]) {
+                $pend = if ($updTarget[$app.Name]) { '  << will be UPDATED to ' + [string]$updTarget[$app.Name].Version } else { '  << will be UPDATED to the latest' }
+                $col = [ConsoleColor]::Cyan
+            }
             elseif ($repairSel[$app.Name]) { $pend = '  << will be REPAIRED'; $col = [ConsoleColor]::Cyan }
             Write-Con ("  {0,3}. {1} {2} {3}{4}{5}" -f $i, $mark, $app.Name, $state, $extra, $pend) $col
         }
         Write-Con ""
         Write-Con "  Toggle: numbers (e.g. 3 or 3,7,12) | V <num> = choose an app's option (e.g. Automate site)" DarkGray
-        Write-Con "  E <num> = queue a repair (re-run an installed app's installer)" DarkGray
-        Write-Con "  F = apply a profile | U = update all installed apps | R = rescan | P = proceed | Q = quit" DarkGray
+        Write-Con "  U <num> = queue an update of that app | E <num> = queue a repair (re-run its installer)" DarkGray
+        Write-Con "  F = apply a profile | R = rescan | P = proceed | Q = quit" DarkGray
         $cmd = (Read-Host 'Command').Trim()
 
         if ($cmd -match '^[Qq]$') { return }
         elseif ($cmd -match '^[Rr]$') { & $rescanState; continue }
+        elseif ($cmd -match '^[Uu]\s*(\d+)$') {
+            # Per-app update toggle (console twin of the row's Update
+            # button; it replaced the old update-everything command).
+            $n = [int]$Matches[1]
+            if ($n -lt 1 -or $n -gt $ordered.Count) { Write-Con "  No such entry." Yellow; continue }
+            $uApp = $ordered[$n - 1]
+            $name = $uApp.Name
+            if (-not $baseline[$name]) { Write-Con "  $name is not installed -- toggle it to install instead." Yellow; continue }
+            if (-not $selected[$name]) { Write-Con "  $name is set to be UNINSTALLED -- toggle it back on first if you meant to update it." Yellow; continue }
+            if (-not (Test-AppUpdatable $uApp)) { Write-Con "  $name is not updated by this tool (it manages its own updates, or is not winget-installed)." Yellow; continue }
+            $updateSel[$name] = -not $updateSel[$name]
+            $updTarget[$name] = $null
+            if ($updateSel[$name]) {
+                $repairSel[$name] = $false   # one or the other
+                # Offer the versions to go to. Latest is the default
+                # (just press Enter); any other newer version can be
+                # picked by number.
+                $uLid = Get-AppLatestId $uApp
+                $uLatest = if ($uLid) { [string]$latest[$uLid] } else { '' }
+                Write-Con "  Looking up available versions..." Cyan
+                $vl = Get-WingetVersionList -Ids @(Get-AppVersionSourceIds $uApp)
+                $opts = @()
+                if ($vl['__status'] -eq 'ok') {
+                    $opts = @(Select-UpgradeChoices -Versions $vl['Versions'] -InstalledVersion ([string]$instVer[$name]) | Where-Object { $_ -and ([string]$_.Version -ne $uLatest) })
+                } else {
+                    Write-Con ("  The version list could not be loaded (" + $vl['__detail'] + ") -- only the latest is offered.") Yellow
+                }
+                if ($opts.Count -gt 0) {
+                    Write-Con ("    0. Latest" + $(if ($uLatest) { " ($uLatest)" } else { '' }) + "   [default]")
+                    for ($p = 0; $p -lt $opts.Count; $p++) { Write-Con ("  {0,3}. {1}" -f ($p + 1), $opts[$p].Version) }
+                    $pick = (Read-Host '  Version number (Enter = latest)').Trim()
+                    if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $opts.Count) {
+                        $updTarget[$name] = $opts[[int]$pick - 1]
+                    }
+                }
+            }
+            continue
+        }
         elseif ($cmd -match '^[Uu]$') {
-            # Console twin of the GUI's 'Update installed apps' button:
-            # every installed app that is update-managed (an explicit
-            # Update spec, or a plain Winget install, which updates via
-            # 'winget upgrade' with the same Id).
-            $targets = @(); $skipped = @()
-            foreach ($app in $ordered) {
-                if (-not [bool]$baseline[$app.Name]) { continue }
-                $updatable = $app.ContainsKey('Update') -or ($app.Install -and $app.Install.Engine -eq 'Winget')
-                if ($updatable) { $targets += $app.Name } else { $skipped += $app.Name }
-            }
-            if ($targets.Count -eq 0) {
-                Write-Con "  No installed app in this menu is update-managed by this tool." Yellow
-                continue
-            }
-            Write-Con ("  UPDATE: " + ($targets -join ', ')) Green
-            if ($skipped.Count -gt 0) { Write-Con ("  Skipped (they manage their own updates or are not winget-managed): " + ($skipped -join ', ')) DarkGray }
-            if (Test-IsSystem) {
-                Write-Con "  Note: this session runs as SYSTEM, where winget is usually unavailable -- these updates will likely fail with clear messages rather than run." Yellow
-            }
-            $ans = Read-Host '  Check these for updates and apply any found? (y/N)'
-            if ($ans -notmatch '^[Yy]') { continue }
-            $steps = @()
-            foreach ($n2 in $targets) { $steps += @{ Name = $n2; Action = 'Update' } }
-            Invoke-ConsoleRun -Plan $steps
-            & $rescanState
+            Write-Con "  Updates are per app now: U <num> queues one (e.g. U 3), then P to proceed." Yellow
             continue
         }
         elseif ($cmd -match '^[Ff]$') {
@@ -1728,6 +2180,7 @@ function Show-ConsoleMenu {
             if (-not $baseline[$name]) { Write-Con "  $name is not installed -- there is nothing to repair (toggle it to install instead)." Yellow; continue }
             if (-not $selected[$name]) { Write-Con "  $name is set to be UNINSTALLED -- toggle it back on first if you meant to repair it." Yellow; continue }
             $repairSel[$name] = -not $repairSel[$name]
+            if ($repairSel[$name]) { $updateSel[$name] = $false; $updTarget[$name] = $null }   # one or the other
             continue
         }
         elseif ($cmd -match '^[Vv]\s*(\d+)$') {
@@ -1751,21 +2204,22 @@ function Show-ConsoleMenu {
                     $selected[$name] = -not $selected[$name]
                     # Turning a row into an uninstall clears any queued
                     # repair -- the two are mutually exclusive.
-                    if (-not $selected[$name]) { $repairSel[$name] = $false }
+                    if (-not $selected[$name]) { $repairSel[$name] = $false; $updateSel[$name] = $false; $updTarget[$name] = $null }
                 }
             }
             continue
         }
         elseif ($cmd -match '^[Pp]$') {
-            $installs = @(); $uninstalls = @(); $repairs = @()
+            $installs = @(); $uninstalls = @(); $updates = @(); $repairs = @()
             foreach ($app in $ordered) {
                 $want = [bool]$selected[$app.Name]; $have = [bool]$baseline[$app.Name]
                 if ($want -and -not $have) { $installs += $app.Name }
                 elseif (-not $want -and $have) { $uninstalls += $app.Name }
+                elseif ($want -and $have -and $updateSel[$app.Name]) { $updates += $app.Name }
                 elseif ($want -and $have -and $repairSel[$app.Name]) { $repairs += $app.Name }
             }
-            if ($installs.Count -eq 0 -and $uninstalls.Count -eq 0 -and $repairs.Count -eq 0) {
-                Write-Con "  Nothing to do -- every selection already matches this machine and no repairs are queued." Yellow
+            if ($installs.Count -eq 0 -and $uninstalls.Count -eq 0 -and $updates.Count -eq 0 -and $repairs.Count -eq 0) {
+                Write-Con "  Nothing to do -- every selection already matches this machine and no updates or repairs are queued." Yellow
                 continue
             }
             $abort = $false
@@ -1780,6 +2234,10 @@ function Show-ConsoleMenu {
             if ($abort) { continue }
             if ($installs.Count -gt 0)   { Write-Con ("  INSTALL:   " + ($installs -join ', ')) Green }
             if ($uninstalls.Count -gt 0) { Write-Con ("  UNINSTALL: " + ($uninstalls -join ', ')) Yellow }
+            if ($updates.Count -gt 0) {
+                $updShow = @(foreach ($un in $updates) { if ($updTarget[$un]) { '{0} (to {1})' -f $un, $updTarget[$un].Version } else { "$un (to the latest)" } })
+                Write-Con ("  UPDATE:    " + ($updShow -join ', ')) Cyan
+            }
             if ($repairs.Count -gt 0)    { Write-Con ("  REPAIR:    " + ($repairs -join ', ')) Cyan }
             $ans = Read-Host '  Proceed? (y/N)'
             if ($ans -notmatch '^[Yy]') { continue }
@@ -1804,6 +2262,11 @@ function Show-ConsoleMenu {
             foreach ($n2 in $installs) {
                 $step = @{ Name = $n2; Action = 'Install' }
                 if ($variantSel.ContainsKey($n2)) { $step.Variant = $variantSel[$n2] }
+                $steps += $step
+            }
+            foreach ($n2 in $updates) {
+                $step = @{ Name = $n2; Action = 'Update' }
+                if ($updTarget[$n2]) { $step.Version = [string]$updTarget[$n2].Version; $step.VersionId = [string]$updTarget[$n2].Id }
                 $steps += $step
             }
             foreach ($n2 in $repairs) {

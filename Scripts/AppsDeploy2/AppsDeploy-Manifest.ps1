@@ -45,6 +45,707 @@
     port in after the architecture is bench-validated.
 #>
 
+# ---------------------------------------------------------------------
+# Version helpers: what is installed, and what is the newest available.
+#
+# INSTALLED version is always read locally (Add/Remove Programs registry
+# data or the Appx package), so it shows in every kind of session.
+#
+# LATEST version comes from winget's own published source index, read
+# DIRECTLY: https://cdn.winget.microsoft.com/cache/source2.msix is a ZIP
+# holding a SQLite database whose 'packages' table has 'id' and
+# 'latest_version' columns (per winget-cli's Schema/2_0 source). Reading
+# the file ourselves means the lookup does NOT need the winget client to
+# work -- which matters, because winget refuses to run for an account
+# that is not the signed-in user (the elevation-account limitation) and
+# is usually unavailable as SYSTEM. Windows ships SQLite as
+# winsqlite3.dll, so no extra component is needed.
+#
+# Per-app manifest fields that drive this:
+#   VersionOf = @{ Arp = '<DisplayName pattern>'[, ...] }   ARP entries
+#               @{ ProductCodes = @('{GUID}', ...) }         exact MSI keys
+#               @{ Appx = @('Package.Name', ...) }           packaged apps
+#               { scriptblock returning a version string }   anything else
+#   LatestId  = '<winget package id>' to look up the newest version.
+#               Defaults to Install.Id for Winget-engine installs; set
+#               it explicitly for apps installed another way, or to ''
+#               to opt out. May be a scriptblock that returns the id
+#               (a Winget Update spec's Id may be one too).
+# ---------------------------------------------------------------------
+$script:ArpCache = $null
+
+function Update-ArpCache {
+    # One pass over the uninstall keys, reused for every app in a scan.
+    $script:ArpCache = @(Get-ItemProperty `
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' `
+        -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName })
+}
+
+function Compare-VersionLoose {
+    # Compares two version strings by their first dotted-number run
+    # ('v1.95.3' -> 1.95.3, '25.001.20997' -> 25.1.20997). Returns -1, 0
+    # or 1; $null when either side has no numbers to compare. Missing
+    # trailing parts count as zero, so 10.0.0 equals 10.0.0.0.
+    param([string]$A, [string]$B)
+    $ma = [regex]::Match([string]$A, '\d+(\.\d+)*')
+    $mb = [regex]::Match([string]$B, '\d+(\.\d+)*')
+    if (-not $ma.Success -or -not $mb.Success) { return $null }
+    $pa = @($ma.Value.Split('.'))
+    $pb = @($mb.Value.Split('.'))
+    $n = [math]::Max($pa.Count, $pb.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $x = if ($i -lt $pa.Count) { [decimal]$pa[$i] } else { [decimal]0 }
+        $y = if ($i -lt $pb.Count) { [decimal]$pb[$i] } else { [decimal]0 }
+        if ($x -lt $y) { return -1 }
+        if ($x -gt $y) { return 1 }
+    }
+    return 0
+}
+
+function Get-AppInstalledVersion {
+    # The installed version of one manifest app, or $null when it is not
+    # installed / the entry declares no VersionOf.
+    param([hashtable]$App)
+    $spec = $App.VersionOf
+    if (-not $spec) { return $null }
+    try {
+        if ($spec -is [scriptblock]) {
+            $v = & $spec
+            if ($v) { return [string]$v } else { return $null }
+        }
+        $vers = @()
+        if ($spec.Appx) {
+            foreach ($pkgName in @($spec.Appx)) {
+                $vers += @(Get-AppxPackage -AllUsers -Name $pkgName -ErrorAction SilentlyContinue |
+                    ForEach-Object { [string]$_.Version })
+            }
+            # A package provisioned for all users counts even before
+            # any user has signed in and received it.
+            $vers += @(Get-ProvisionedPackages | Where-Object { $_.DisplayName -in @($spec.Appx) } |
+                ForEach-Object { [string]$_.Version })
+        } else {
+            if ($null -eq $script:ArpCache) { Update-ArpCache }
+            $hits = @()
+            if ($spec.ProductCodes) {
+                $hits = @($script:ArpCache | Where-Object { $_.PSChildName -in @($spec.ProductCodes) })
+            } elseif ($spec.Arp) {
+                foreach ($pat in @($spec.Arp)) {
+                    $hits += @($script:ArpCache | Where-Object { $_.DisplayName -like $pat })
+                }
+            }
+            $vers = @($hits | ForEach-Object { [string]$_.DisplayVersion })
+        }
+        $vers = @($vers | Where-Object { $_ })
+        if ($vers.Count -eq 0) { return $null }
+        # Several entries (x64 + x86, old + new side by side): the
+        # highest is the one worth showing.
+        $best = $vers[0]
+        foreach ($v in $vers) {
+            if ((Compare-VersionLoose $v $best) -gt 0) { $best = $v }
+        }
+        return $best
+    } catch { return $null }
+}
+
+function Get-AppLatestId {
+    # Which winget package id answers 'what is the newest version of
+    # this app?' -- or $null when there is nothing to look up.
+    param([hashtable]$App)
+    if ($App.ContainsKey('LatestId')) {
+        # A scriptblock picks the id at run time (e.g. Node.js follows
+        # the major version that is installed).
+        if ($App.LatestId -is [scriptblock]) {
+            $dyn = $null
+            try { $dyn = & $App.LatestId } catch {}
+            if ($dyn) { return [string]$dyn } else { return $null }
+        }
+        if ($App.LatestId) { return [string]$App.LatestId } else { return $null }
+    }
+    if ($App.Install -is [hashtable] -and $App.Install.Engine -eq 'Winget' -and $App.Install.Id) {
+        return [string]$App.Install.Id
+    }
+    return $null
+}
+
+function Get-NodeLineId {
+    # Which winget package tracks the Node.js that is INSTALLED?
+    # Node is published under several ids at once: OpenJS.NodeJS.LTS
+    # (whatever the LTS line is today) and one id per major version
+    # (OpenJS.NodeJS.24, ...). winget files an installed copy under its
+    # VERSIONED id (CONFIRMED on WSWA1ITG070: 'winget list node' showed
+    # Node 24.14.0 as OpenJS.NodeJS.24 with 24.22.3 available, while
+    # 'upgrade --id OpenJS.NodeJS.LTS' found nothing). The menu uses this
+    # id as an extra source for the update-version dropdown, so a tech
+    # can stay on the installed major line (24.x) instead of taking the
+    # default jump to the newest LTS.
+    if ($null -eq $script:ArpCache) { Update-ArpCache }
+    $e = $script:ArpCache | Where-Object { $_.DisplayName -eq 'Node.js' } | Select-Object -First 1
+    if ($e -and ([string]$e.DisplayVersion -match '^(\d+)\.')) { return ('OpenJS.NodeJS.' + $Matches[1]) }
+    return 'OpenJS.NodeJS.LTS'
+}
+
+function Get-AppUpdateId {
+    # The winget package id an Update of this app goes to: an explicit
+    # Winget Update spec's Id, else the Winget install Id.
+    param([hashtable]$App)
+    $id = $null
+    if ($App.ContainsKey('Update') -and $App.Update -is [hashtable] -and $App.Update.Engine -eq 'Winget') { $id = $App.Update.Id }
+    elseif ($App.Install -is [hashtable] -and $App.Install.Engine -eq 'Winget') { $id = $App.Install.Id }
+    if ($id -is [scriptblock]) { try { $id = & $id } catch { $id = $null } }
+    if ($id) { return [string]$id } else { return $null }
+}
+
+function Get-AppVersionSourceIds {
+    # Every winget id whose published versions the update-version
+    # dropdown should offer: the update id first, then any extras the
+    # entry lists in VersionSources (ids or scriptblocks returning one).
+    param([hashtable]$App)
+    $ids = @()
+    $main = Get-AppUpdateId $App
+    if ($main) { $ids += $main }
+    foreach ($extra in @($App.VersionSources)) {
+        $x = $extra
+        if ($x -is [scriptblock]) { try { $x = & $x } catch { $x = $null } }
+        if ($x -and ([string]$x -notin $ids)) { $ids += [string]$x }
+    }
+    # Plain return on purpose (callers wrap in @()): a ',$ids' return
+    # NESTS when the caller also wraps it, and the two ids then reached
+    # winget glued together as one (caught in testing).
+    return $ids
+}
+
+function Select-UpgradeChoices {
+    # From raw version entries (@{ Version; Id }), keep the ones NEWER
+    # than what is installed, drop duplicates (first source wins), and
+    # return them newest first. This is what a tech picks from.
+    param($Versions, [string]$InstalledVersion, [int]$Max = 30)
+    $seen = @{}
+    $keep = @()
+    foreach ($v in @($Versions)) {
+        $ver = [string]$v.Version
+        if (-not $ver -or $seen.ContainsKey($ver)) { continue }
+        if ($InstalledVersion) {
+            $c = Compare-VersionLoose $ver $InstalledVersion
+            if ($null -eq $c -or $c -le 0) { continue }
+        }
+        $seen[$ver] = $true
+        $keep += $v
+    }
+    # Newest first. Lists are short, so a plain selection sort with the
+    # loose comparer is fine (Sort-Object cannot use a custom comparer).
+    $arr = @($keep)
+    for ($i = 0; $i -lt $arr.Count - 1; $i++) {
+        $best = $i
+        for ($j = $i + 1; $j -lt $arr.Count; $j++) {
+            if ((Compare-VersionLoose ([string]$arr[$j].Version) ([string]$arr[$best].Version)) -gt 0) { $best = $j }
+        }
+        if ($best -ne $i) { $tmp = $arr[$i]; $arr[$i] = $arr[$best]; $arr[$best] = $tmp }
+    }
+    if ($arr.Count -gt $Max) { $arr = @($arr[0..($Max - 1)]) }
+    return $arr   # plain return; callers wrap in @() (see Get-AppVersionSourceIds)
+}
+
+function Get-WingetVersionList {
+    # Every published version of the given winget package ids, via
+    # 'winget show --versions'. Unlike the latest-version lookup this
+    # DOES need a working winget client -- which is fine, because the
+    # list only matters where an update can actually run. Returns a
+    # hashtable: Versions = @( @{ Version; Id } ... ), plus
+    # '__status' ('ok' | 'failed') and '__detail'.
+    # SELF-CONTAINED (runs on a background thread in the menu), and it
+    # starts winget with no window: the menu process has no console, so
+    # a plainly launched console program would flash one on screen.
+    param([string[]]$Ids, [int]$TimeoutSeconds = 45)
+    $result = @{ '__status' = 'failed'; '__detail' = ''; 'Versions' = @() }
+    try {
+        $winget = $null
+        $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $winget = $cmd.Source }
+        if (-not $winget) {
+            $cand = Get-ChildItem (Join-Path $env:ProgramFiles 'WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe') -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+            if ($cand) { $winget = $cand.FullName }
+        }
+        if (-not $winget) { $result['__detail'] = 'winget.exe was not found'; return $result }
+        $all = @()
+        $notes = @()
+        foreach ($id in @($Ids)) {
+            if (-not $id) { continue }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $winget
+            $psi.Arguments = ('show --id "{0}" -e --versions --source winget --accept-source-agreements --disable-interactivity' -f $id)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+                try { $proc.Kill() } catch {}
+                $notes += ('{0}: winget did not answer in {1}s' -f $id, $TimeoutSeconds)
+                continue
+            }
+            $text = [string]$outTask.Result
+            if ($proc.ExitCode -ne 0) {
+                $notes += ('{0}: winget exit code {1}' -f $id, $proc.ExitCode)
+                continue
+            }
+            # Output is a one-column table: a 'Version' header, a line
+            # of dashes, then one version per line.
+            $pastHeader = $false
+            foreach ($raw in ($text -split "`r?`n")) {
+                $line = ([string](($raw -split "`r")[-1])).Trim()
+                if (-not $pastHeader) {
+                    if ($line -match '^-{3,}$') { $pastHeader = $true }
+                    continue
+                }
+                if ($line -match '^\d[\w\.\-\+]*$') { $all += @{ Version = $line; Id = [string]$id } }
+            }
+        }
+        $result['Versions'] = $all
+        if ($all.Count -gt 0) {
+            $result['__status'] = 'ok'
+            if ($notes.Count -gt 0) { $result['__detail'] = ($notes -join '; ') }
+        } else {
+            $result['__detail'] = if ($notes.Count -gt 0) { $notes -join '; ' } else { 'winget listed no versions' }
+        }
+    } catch {
+        $result['__detail'] = $_.Exception.Message
+    }
+    return $result
+}
+
+function Test-AppUpdatable {
+    # Can this tool update the app? An explicit Update spec, or a plain
+    # Winget install (which updates via 'winget upgrade' with the same
+    # Id). Everything else manages its own updates.
+    param([hashtable]$App)
+    return [bool]($App.ContainsKey('Update') -or ($App.Install -is [hashtable] -and $App.Install.Engine -eq 'Winget'))
+}
+
+function Get-WingetLatestVersions {
+    # Newest published version for each winget package id, read straight
+    # from winget's source index (see the header above). Returns a
+    # hashtable: id -> version, plus two bookkeeping keys:
+    #   '__status' = 'ok' | 'stale' (served from an old cache) | 'failed'
+    #   '__detail' = a short human-readable note for the menu's footer
+    # SELF-CONTAINED on purpose (no calls to other functions in this
+    # file): the menu runs it on a background thread so the window never
+    # waits on the network.
+    param(
+        [string[]]$Ids,
+        [string]$CacheDir = (Join-Path $env:ProgramData 'RWW\AppsDeploy\Cache'),
+        [int]$MaxAgeMinutes = 240,
+        [string]$SqliteLibrary = 'winsqlite3.dll'
+    )
+    $result = @{ '__status' = 'failed'; '__detail' = '' }
+    if (-not $Ids -or $Ids.Count -eq 0) { $result['__status'] = 'ok'; return $result }
+    try {
+        if (-not (Test-Path -LiteralPath $CacheDir)) { New-Item -Path $CacheDir -ItemType Directory -Force | Out-Null }
+        $msix = Join-Path $CacheDir 'source2.msix'
+        $db   = Join-Path $CacheDir 'index.db'
+        $downloadNote = ''
+        $fresh = (Test-Path -LiteralPath $msix) -and
+                 (((Get-Date) - (Get-Item -LiteralPath $msix).LastWriteTime).TotalMinutes -lt $MaxAgeMinutes)
+        if (-not $fresh) {
+            $tmp = "$msix.new"
+            try {
+                try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+                $rq = [System.Net.HttpWebRequest]::Create('https://cdn.winget.microsoft.com/cache/source2.msix')
+                $rq.UserAgent = 'RWW-AppsDeploy/2'
+                $rq.Timeout = 15000
+                $rq.ReadWriteTimeout = 20000
+                $rs = $rq.GetResponse()
+                try {
+                    $in = $rs.GetResponseStream()
+                    $out = [System.IO.File]::Create($tmp)
+                    try { $in.CopyTo($out) } finally { $out.Close() }
+                } finally { $rs.Close() }
+                # A real index is a ZIP ('PK'); a web filter's block page
+                # is not -- never let one replace a good cache.
+                $fs = [System.IO.File]::OpenRead($tmp)
+                $sig = New-Object byte[] 2
+                try { [void]$fs.Read($sig, 0, 2) } finally { $fs.Close() }
+                if ($sig[0] -eq 0x50 -and $sig[1] -eq 0x4B) {
+                    Move-Item -LiteralPath $tmp -Destination $msix -Force
+                    if (Test-Path -LiteralPath $db) { Remove-Item -LiteralPath $db -Force }
+                } else {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    $downloadNote = 'the download was not a package (web filter?)'
+                }
+            } catch {
+                $downloadNote = $_.Exception.Message
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Test-Path -LiteralPath $msix)) {
+            $result['__detail'] = "could not download winget's index: $downloadNote"
+            return $result
+        }
+        if (-not (Test-Path -LiteralPath $db)) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($msix)
+            try {
+                $entry = $zip.Entries | Where-Object { $_.Name -eq 'index.db' } | Select-Object -First 1
+                if (-not $entry) {
+                    $result['__detail'] = "winget's index package has no index.db inside (format changed?)"
+                    return $result
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $db, $true)
+            } finally { $zip.Dispose() }
+        }
+        $typeName = 'RwwSqlite_' + ($SqliteLibrary -replace '[^A-Za-z0-9]', '_')
+        if (-not ($typeName -as [type])) {
+            $code = @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class $typeName {
+    const string Lib = "$SqliteLibrary";
+    [DllImport(Lib, EntryPoint = "sqlite3_open_v2")] static extern int Open(byte[] filename, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport(Lib, EntryPoint = "sqlite3_prepare_v2")] static extern int Prepare(IntPtr db, byte[] sql, int nByte, out IntPtr stmt, IntPtr tail);
+    [DllImport(Lib, EntryPoint = "sqlite3_step")] static extern int Step(IntPtr stmt);
+    [DllImport(Lib, EntryPoint = "sqlite3_column_text")] static extern IntPtr ColText(IntPtr stmt, int col);
+    [DllImport(Lib, EntryPoint = "sqlite3_column_bytes")] static extern int ColBytes(IntPtr stmt, int col);
+    [DllImport(Lib, EntryPoint = "sqlite3_finalize")] static extern int Fin(IntPtr stmt);
+    [DllImport(Lib, EntryPoint = "sqlite3_close")] static extern int Close(IntPtr db);
+    static byte[] Z(string s) {
+        byte[] b = Encoding.UTF8.GetBytes(s);
+        byte[] z = new byte[b.Length + 1];
+        Array.Copy(b, z, b.Length);
+        return z;
+    }
+    static string Txt(IntPtr stmt, int col) {
+        IntPtr p = ColText(stmt, col);
+        if (p == IntPtr.Zero) return null;
+        int n = ColBytes(stmt, col);
+        byte[] b = new byte[n];
+        Marshal.Copy(p, b, 0, n);
+        return Encoding.UTF8.GetString(b);
+    }
+    // Runs a two-column SELECT and returns column0 -> column1.
+    public static Dictionary<string, string> Pairs(string dbPath, string sql) {
+        Dictionary<string, string> r = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        IntPtr db;
+        int rc = Open(Z(dbPath), out db, 1, IntPtr.Zero);   // 1 = SQLITE_OPEN_READONLY
+        if (rc != 0) { if (db != IntPtr.Zero) Close(db); throw new Exception("sqlite open failed (" + rc + ")"); }
+        try {
+            IntPtr st;
+            rc = Prepare(db, Z(sql), -1, out st, IntPtr.Zero);
+            if (rc != 0) throw new Exception("sqlite prepare failed (" + rc + ")");
+            try {
+                while (Step(st) == 100) {   // 100 = SQLITE_ROW
+                    string k = Txt(st, 0);
+                    if (k != null) r[k] = Txt(st, 1);
+                }
+            } finally { Fin(st); }
+        } finally { Close(db); }
+        return r;
+    }
+}
+"@
+            Add-Type -TypeDefinition $code
+        }
+        $list = (@($Ids) | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" }) -join ','
+        $rows = ($typeName -as [type])::Pairs($db, "SELECT id, latest_version FROM packages WHERE id COLLATE NOCASE IN ($list)")
+        foreach ($k in $rows.Keys) { $result[[string]$k] = [string]$rows[$k] }
+        if ($downloadNote) {
+            $result['__status'] = 'stale'
+            $result['__detail'] = "using a cached index (refresh failed: $downloadNote)"
+        } else {
+            $result['__status'] = 'ok'
+        }
+    } catch {
+        $result['__detail'] = $_.Exception.Message
+    }
+    return $result
+}
+
+# ---------------------------------------------------------------------
+# Machine-wide install of packaged (MSIX) apps, straight from the winget
+# catalog -- no winget client involved.
+#
+# WHY: winget installs an MSIX for the account running it only. Techs
+# run this tool as the local Administrator or as SYSTEM (Backstage), so
+# a per-user install lands in the wrong profile or cannot run at all.
+# Aaron's rule: everything installs machine-wide. For MSIX that means
+# PROVISIONING the package (Add-AppxProvisionedPackage): every user
+# gets it at their next sign-in.
+#
+# HOW: the winget catalog is a public GitHub repo of small YAML files.
+# Each package version has '<Id>.installer.yaml' naming the installer's
+# download URL, its SHA-256, and the packages it depends on. This code
+# reads that file, downloads the installer, checks the hash, makes sure
+# each dependency is on the machine, and provisions the package.
+# ---------------------------------------------------------------------
+$script:ProvCache = $null
+$script:UseScanCache = $false
+
+function Start-ScanCache {
+    # Menu scans call this once per scan: Add/Remove Programs and the
+    # provisioned-package list are then read once and reused for every
+    # app. The WORKER never calls it, so its detection is always live.
+    $script:UseScanCache = $true
+    Update-ArpCache
+    $script:ProvCache = $null
+}
+
+function Get-ProvisionedPackages {
+    # Packages provisioned for all users on this machine.
+    if ($script:UseScanCache -and $null -ne $script:ProvCache) { return $script:ProvCache }
+    $p = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue)
+    if ($script:UseScanCache) { $script:ProvCache = $p }
+    return $p
+}
+
+function ConvertFrom-WingetInstallerYaml {
+    # Pulls the few fields this tool needs out of a winget installer
+    # manifest. Not a general YAML parser: it understands the fixed
+    # layout these files use (top-level keys, then an 'Installers:' list
+    # with one '- Architecture:' block per architecture; a value given
+    # inside a block overrides the top-level one).
+    param([string]$Text, [string]$Arch = 'x64')
+    $lines = @($Text -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() })
+    $root = @()
+    $blocks = @()
+    $cur = $null
+    $inInstallers = $false
+    foreach ($ln in $lines) {
+        if ($ln -match '^Installers:\s*$') { $inInstallers = $true; continue }
+        if ($inInstallers) {
+            if ($ln -match '^\S' -and $ln -notmatch '^- ') {
+                # back at a top-level key: the Installers list is over
+                $inInstallers = $false
+                if ($null -ne $cur) { $blocks += , $cur; $cur = $null }
+                $root += $ln
+                continue
+            }
+            if ($ln -match '^- ') {
+                if ($null -ne $cur) { $blocks += , $cur }
+                $cur = @($ln)
+            } elseif ($null -ne $cur) {
+                $cur += $ln
+            }
+            continue
+        }
+        $root += $ln
+    }
+    if ($null -ne $cur) { $blocks += , $cur }
+
+    $clean = { param($v) if ($null -eq $v) { return $null } ([string]$v).Trim().Trim("'").Trim('"') }
+    # A key at the START of a top-level line (never a nested one).
+    $rootKey = {
+        param($key)
+        foreach ($l in $root) { if ($l -match ('^' + [regex]::Escape($key) + ':\s*(\S.*)$')) { return (& $clean $Matches[1]) } }
+        return $null
+    }
+    # A key anywhere in a set of lines (indented, or after a list dash).
+    $anyKey = {
+        param($set, $key)
+        foreach ($l in @($set)) { if ($l -match ('^\s*(?:-\s+)?' + [regex]::Escape($key) + ':\s*(\S.*)$')) { return (& $clean $Matches[1]) } }
+        return $null
+    }
+    # '- PackageIdentifier: X' entries (with optional MinimumVersion)
+    # that follow a 'PackageDependencies:' line.
+    $deps = {
+        param($set)
+        $found = @()
+        $on = $false
+        foreach ($l in @($set)) {
+            if ($l -match '^\s*PackageDependencies:\s*$') { $on = $true; continue }
+            if (-not $on) { continue }
+            if ($l -match '^\s*-\s*PackageIdentifier:\s*(\S+)') {
+                $found += @{ Id = (& $clean $Matches[1]); MinVersion = $null }
+            } elseif ($l -match '^\s*MinimumVersion:\s*(\S+)' -and $found.Count -gt 0) {
+                $found[$found.Count - 1].MinVersion = (& $clean $Matches[1])
+            } else {
+                $on = $false
+            }
+        }
+        return $found
+    }
+
+    $pick = $null
+    foreach ($want in @($Arch, 'x64', 'neutral')) {
+        foreach ($b in $blocks) {
+            if ((& $anyKey $b 'Architecture') -eq $want) { $pick = $b; break }
+        }
+        if ($null -ne $pick) { break }
+    }
+    if ($null -eq $pick -and $blocks.Count -gt 0) { $pick = $blocks[0] }
+    if ($null -eq $pick) { return $null }
+
+    $firstOf = { param($a, $b) if ($a) { $a } else { $b } }
+    $blockDeps = @(& $deps $pick)
+    $rootDeps = @(& $deps $root)
+    return @{
+        Type         = (& $firstOf (& $anyKey $pick 'InstallerType') (& $rootKey 'InstallerType'))
+        NestedType   = (& $firstOf (& $anyKey $pick 'NestedInstallerType') (& $rootKey 'NestedInstallerType'))
+        NestedPath   = (& $firstOf (& $anyKey $pick 'RelativeFilePath') (& $anyKey $root 'RelativeFilePath'))
+        Url          = (& $anyKey $pick 'InstallerUrl')
+        Sha256       = (& $anyKey $pick 'InstallerSha256')
+        Family       = (& $firstOf (& $anyKey $pick 'PackageFamilyName') (& $rootKey 'PackageFamilyName'))
+        Silent       = (& $firstOf (& $anyKey $pick 'Silent') (& $anyKey $root 'Silent'))
+        Dependencies = $(if ($blockDeps.Count -gt 0) { $blockDeps } else { $rootDeps })
+    }
+}
+
+function Get-WingetCatalogInstaller {
+    # Reads one package version's installer manifest from the public
+    # winget catalog on GitHub. Returns the parsed fields, or $null
+    # (with the reason in $script:CatalogError) when it cannot.
+    param([string]$Id, [string]$Version, [string]$Arch = 'x64')
+    $script:CatalogError = ''
+    try {
+        $parts = $Id.Split('.')
+        $path = $parts[0].Substring(0, 1).ToLower() + '/' + ($parts -join '/') + '/' + $Version + '/' + $Id + '.installer.yaml'
+        $url = 'https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/' + $path
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+        $rq = [System.Net.HttpWebRequest]::Create($url)
+        $rq.UserAgent = 'RWW-AppsDeploy/2'
+        $rq.Timeout = 20000
+        $rs = $rq.GetResponse()
+        try {
+            $rd = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $text = $rd.ReadToEnd()
+        } finally { $rs.Close() }
+        $m = ConvertFrom-WingetInstallerYaml -Text $text -Arch $Arch
+        if ($null -eq $m -or -not $m.Url) { $script:CatalogError = "the catalog entry for $Id $Version lists no installer"; return $null }
+        return $m
+    } catch {
+        $script:CatalogError = "could not read the catalog entry for $Id $Version ($($_.Exception.Message))"
+        return $null
+    }
+}
+
+function Install-CatalogMsixMachineWide {
+    # Installs (provisions) a packaged app for ALL users. Runs in the
+    # worker, from a manifest Custom script:
+    #     Install-CatalogMsixMachineWide -Context $Context -Id 'Microsoft.WindowsApp'
+    # $Context.Version, when set, is the exact version to install (the
+    # tech picked it); otherwise the newest published version is used.
+    # Success or failure is judged afterwards by the app's Detect.
+    param($Context, [string]$Id)
+    $log = $Context.Log
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+
+    $ver = [string]$Context.Version
+    if (-not $ver) {
+        $lv = Get-WingetLatestVersions -Ids @($Id)
+        $ver = [string]$lv[$Id]
+        if (-not $ver) {
+            & $log "Could not find the newest version of $Id in winget's index ($($lv['__detail']))." 'ERROR'
+            return
+        }
+    }
+    $m = Get-WingetCatalogInstaller -Id $Id -Version $ver -Arch $arch
+    if ($null -eq $m) { & $log "Cannot install ${Id}: $script:CatalogError." 'ERROR'; return }
+    if ($m.Type -notin @('msix', 'appx')) {
+        & $log "$Id $ver is published as '$($m.Type)', not as an MSIX package -- it cannot be provisioned this way." 'ERROR'
+        return
+    }
+
+    $allPkgs = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)
+    # Already at (or past) this version? Nothing to do for an install or
+    # update; a Repair re-provisions anyway.
+    if ($m.Family -and $Context.Action -ne 'Repair') {
+        $have = $null
+        foreach ($p in @($allPkgs | Where-Object { $_.PackageFamilyName -eq $m.Family })) {
+            if ($null -eq $have -or (Compare-VersionLoose ([string]$p.Version) $have) -gt 0) { $have = [string]$p.Version }
+        }
+        foreach ($p in @(Get-ProvisionedPackages | Where-Object { $_.DisplayName -eq ($m.Family -replace '_.*$', '') })) {
+            if ($null -eq $have -or (Compare-VersionLoose ([string]$p.Version) $have) -gt 0) { $have = [string]$p.Version }
+        }
+        if ($have -and (Compare-VersionLoose $have $ver) -ge 0 -and $Context.Action -eq 'Update') {
+            & $log "$Id is already at $have -- nothing newer to apply."
+            return
+        }
+    }
+
+    $dir = Join-Path $Context.StageDir ('Msix\' + $Id)
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -Path $dir -ItemType Directory -Force | Out-Null }
+
+    # Downloads one catalog installer and checks it against the hash the
+    # catalog publishes. Returns the local path, or $null on any doubt.
+    $fetch = {
+        param($entry, $label)
+        $name = [System.IO.Path]::GetFileName(([uri]$entry.Url).AbsolutePath)
+        if (-not $name) { $name = ($label -replace '[^A-Za-z0-9\.]', '_') + '.bin' }
+        $dest = Join-Path $dir $name
+        Invoke-LoggedDownload -Url $entry.Url -OutFile $dest
+        if (-not (Test-Path -LiteralPath $dest)) { & $log "The download of $label did not produce a file." 'ERROR'; return $null }
+        if ($entry.Sha256) {
+            $got = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+            if ($got -ne ([string]$entry.Sha256).ToUpper()) {
+                & $log "The downloaded $label does not match the hash the winget catalog publishes -- refusing to install it." 'ERROR'
+                Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+                return $null
+            }
+            & $log "Verified the $label download against the catalog's hash."
+        }
+        return $dest
+    }
+
+    # Dependencies: frameworks the app needs. Skip any already on the
+    # machine; otherwise fetch them from the catalog too.
+    $depPaths = @()
+    foreach ($d in @($m.Dependencies)) {
+        if (-not $d -or -not $d.Id) { continue }
+        $dlv = Get-WingetLatestVersions -Ids @($d.Id)
+        $dver = [string]$dlv[$d.Id]
+        if (-not $dver) { & $log "Dependency $($d.Id): not found in winget's index -- continuing without it." 'WARN'; continue }
+        $dm = Get-WingetCatalogInstaller -Id $d.Id -Version $dver -Arch $arch
+        if ($null -eq $dm) { & $log "Dependency $($d.Id): $script:CatalogError -- continuing without it." 'WARN'; continue }
+        $present = $false
+        if ($dm.Family) {
+            foreach ($p in @($allPkgs | Where-Object { $_.PackageFamilyName -eq $dm.Family })) {
+                if (-not $d.MinVersion -or (Compare-VersionLoose ([string]$p.Version) $d.MinVersion) -ge 0) { $present = $true; break }
+            }
+        }
+        if ($present) { & $log "Dependency $($d.Id) is already on this machine."; continue }
+        & $log "Dependency $($d.Id) is missing -- getting version $dver."
+        $df = & $fetch $dm "dependency $($d.Id)"
+        if (-not $df) { continue }
+        if ($dm.Type -in @('msix', 'appx')) {
+            $depPaths += $df
+        } elseif ($dm.Type -eq 'zip' -and $dm.NestedPath) {
+            $unz = Join-Path $dir ('dep_' + ($d.Id -replace '[^A-Za-z0-9]', '_'))
+            if (Test-Path -LiteralPath $unz) { Remove-Item -LiteralPath $unz -Recurse -Force -ErrorAction SilentlyContinue }
+            Expand-Archive -LiteralPath $df -DestinationPath $unz -Force
+            $inner = Join-Path $unz ($dm.NestedPath -replace '/', '\')
+            if (Test-Path -LiteralPath $inner) { $depPaths += $inner } else { & $log "Dependency $($d.Id): '$($dm.NestedPath)' was not inside the downloaded archive." 'WARN' }
+        } else {
+            # A framework shipped as its own installer (e.g. the Windows
+            # App Runtime): it installs machine-wide by itself.
+            $sw = if ($dm.Silent) { [string]$dm.Silent } else { '' }
+            $dc = Invoke-ProcessStep -FilePath $df -Arguments $sw
+            if ($null -ne $dc) { & $log "Dependency $($d.Id) installer exit code: $dc" }
+        }
+    }
+
+    $file = & $fetch $m "$Id $ver package"
+    if (-not $file) { return }
+    & $log "Provisioning $Id $ver for all users (each user receives it at their next sign-in)..."
+    try {
+        if ($depPaths.Count -gt 0) {
+            Add-AppxProvisionedPackage -Online -PackagePath $file -DependencyPackagePath $depPaths -SkipLicense -Regions 'all' -ErrorAction Stop | Out-Null
+        } else {
+            Add-AppxProvisionedPackage -Online -PackagePath $file -SkipLicense -Regions 'all' -ErrorAction Stop | Out-Null
+        }
+        & $log "Provisioned."
+    } catch {
+        if ($Context.Action -eq 'Repair') {
+            & $log "Re-provisioning was refused, which Windows does when this exact version is already provisioned: $($_.Exception.Message)" 'WARN'
+        } else {
+            & $log "Provisioning failed: $($_.Exception.Message)" 'ERROR'
+        }
+    }
+}
+
 # Display order of the category cards in the menu: LAYERS, foundation
 # first (Aaron's model) -- base runtimes every PC can carry, then the
 # agents every company machine needs, then Office, then the per-user
@@ -120,6 +821,7 @@ $script:AppManifest = @(
     @{
         Name     = '7-Zip'
         Category = 'Utilities'
+        VersionOf = @{ Arp = '7-Zip*' }
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -134,6 +836,7 @@ $script:AppManifest = @(
     @{
         Name     = 'VLC Media Player'
         Category = 'Utilities'
+        VersionOf = @{ Arp = 'VLC media player*' }
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -157,6 +860,10 @@ $script:AppManifest = @(
     @{
         Name     = 'Google Chrome'
         Category = 'Browsers'
+        VersionOf = @{ Arp = 'Google Chrome*' }
+        # Chrome updates itself; the id is only for showing the newest
+        # version next to the installed one.
+        LatestId  = 'Google.Chrome'
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -175,6 +882,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Mozilla Firefox'
         Category = 'Browsers'
+        VersionOf = @{ Arp = 'Mozilla Firefox*' }
         Detect   = {
             # ARP name embeds version/locale ('Mozilla Firefox (x64
             # en-US)'), hence the wildcard. Nothing else starts with
@@ -197,6 +905,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Microsoft VS Code'
         Category = 'Development'
+        VersionOf = @{ Arp = 'Microsoft Visual Studio Code*' }
         Detect   = {
             # HKLM only, like every Detect here: this tool installs
             # machine-wide (--scope machine picks VS Code's System
@@ -220,55 +929,34 @@ $script:AppManifest = @(
     @{
         Name     = 'Windows Terminal'
         Category = 'Utilities'
-        # MSIX/Store-packaged app, so all three legs differ from the
+        VersionOf = @{ Appx = @('Microsoft.WindowsTerminal') }
+        LatestId  = 'Microsoft.WindowsTerminal'
+        # Packaged (MSIX) app, so all three legs differ from the
         # registry-based pattern:
-        #  - Detect: packaged apps never appear in ARP; Get-AppxPackage
-        #    -AllUsers is the machine-level truth (we always run elevated).
-        #  - Install: MSIX has no machine-wide installer, so winget runs
-        #    WITHOUT --scope machine; the app installs for the account
-        #    running the tool. Preinstalled on Win11, so this mostly
-        #    stays checked and skipped. Not installable as SYSTEM (no
-        #    user context) -- it will fail visibly there.
-        #  - Uninstall: winget would remove it for the current user only
-        #    and -AllUsers detection would rightly still see it. Custom
-        #    step removes it for ALL users and de-provisions it so new
+        #  - Detect: packaged apps never appear in Add/Remove Programs.
+        #    Installed for any user OR provisioned for all users counts.
+        #  - Install: PROVISIONED machine-wide (Aaron's rule: everything
+        #    installs for all users). winget would install it only for
+        #    the account running the tool -- the local Administrator or
+        #    SYSTEM, never the person who uses the machine. See
+        #    Install-CatalogMsixMachineWide. Preinstalled on Windows 11,
+        #    so this mostly stays checked and skipped.
+        #  - Update: the same provisioning, with a newer version.
+        #  - Uninstall: removed for ALL users and de-provisioned, so new
         #    profiles do not get it back.
         Detect   = {
-            [bool](Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue)
+            [bool]((Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsTerminal' -ErrorAction SilentlyContinue) -or
+                   (Get-ProvisionedPackages | Where-Object { $_.DisplayName -eq 'Microsoft.WindowsTerminal' }))
         }
-        # Custom (not plain Winget) on purpose: a freshly installed
-        # Terminal auto-launches itself with an idle shell (CONFIRMED
-        # twice on WSTEST001). This runs the same winget install, then
-        # watches ~15s and closes any Terminal process that appears.
-        # That is safe BECAUSE this step only runs when detection said
-        # Terminal was absent -- any Terminal process during the step is
-        # the auto-launch, never a tech's own session.
         Install   = @{ Engine = 'Custom'; Script = {
             param($Context)
-            $winget = Resolve-WinGet
-            if (-not $winget) { & $Context.Log 'winget.exe could not be located.' 'ERROR'; return }
-            $mode = if ($Context.Interactive) { '--interactive' } else { '--silent --disable-interactivity' }
-            # A Repair re-runs this script over an existing install:
-            # winget needs --force or it no-ops with 'already installed'.
-            if ($Context.Action -eq 'Repair') { $mode = "--force $mode" }
-            $code = Invoke-ProcessStep -FilePath $winget -Arguments "install --id Microsoft.WindowsTerminal -e $mode --accept-source-agreements --accept-package-agreements --source winget"
-            if ($null -ne $code) { & $Context.Log "winget exit code: $code" }
-            # The auto-launch kill watch runs ONLY on a true install: the
-            # only-safe-because-absent reasoning in the header does not
-            # hold for a Repair, where a Terminal process could be a
-            # tech's own live session.
-            if ($Context.Action -eq 'Repair') { return }
-            $deadline = (Get-Date).AddSeconds(15)
-            while ((Get-Date) -lt $deadline) {
-                Start-Sleep -Seconds 2
-                $stray = @(Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)
-                if ($stray.Count -gt 0) {
-                    & $Context.Log "Closing the Windows Terminal window that auto-opens after install."
-                    foreach ($p in $stray) { try { & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null } catch {} }
-                    break
-                }
-            }
+            Install-CatalogMsixMachineWide -Context $Context -Id 'Microsoft.WindowsTerminal'
         } }
+        Update    = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            Install-CatalogMsixMachineWide -Context $Context -Id 'Microsoft.WindowsTerminal'
+        } }
+        VersionSources = @('Microsoft.WindowsTerminal')
         Uninstall = @{ Engine = 'Custom'; Script = {
             param($Context)
             & $Context.Log "Removing the Windows Terminal package for all users..."
@@ -281,11 +969,14 @@ $script:AppManifest = @(
                 $prov | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
             }
         } }
-        Notes     = 'Store-packaged (MSIX). Preinstalled on Windows 11; install is per-user by nature. Uninstall removes it for all users and de-provisions it.'
+        Notes     = 'Packaged (MSIX) app, preinstalled on Windows 11. Installed machine-wide: every user gets it at their next sign-in. Uninstall removes it for all users.'
     }
     @{
         Name     = 'Windows App'
         Category = 'Utilities'
+        VersionOf = @{ Appx = @('MicrosoftCorporationII.Windows365', 'MicrosoftCorporationII.WindowsApp') }
+        LatestId  = 'Microsoft.WindowsApp'
+        VersionSources = @('Microsoft.WindowsApp')
         # MSIX pattern (same as Windows Terminal). Identity gotcha: this
         # app grew out of the 'Windows 365' app, so its package identity
         # is historically MicrosoftCorporationII.Windows365, NOT
@@ -295,10 +986,25 @@ $script:AppManifest = @(
         # everywhere). The first bench install proves which name is real:
         # 'verified by detection' only appears if one matched.
         Detect   = {
-            [bool](Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -in @('MicrosoftCorporationII.Windows365', 'MicrosoftCorporationII.WindowsApp') })
+            [bool]((Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+                       Where-Object { $_.Name -in @('MicrosoftCorporationII.Windows365', 'MicrosoftCorporationII.WindowsApp') }) -or
+                   (Get-ProvisionedPackages |
+                       Where-Object { $_.DisplayName -in @('MicrosoftCorporationII.Windows365', 'MicrosoftCorporationII.WindowsApp') }))
         }
-        Install   = @{ Engine = 'Winget'; Id = 'Microsoft.WindowsApp'; MachineScope = $false }
+        # PROVISIONED machine-wide (Aaron's rule, 'especially so with
+        # the Windows App'): the old per-user winget install put it in
+        # the profile of whoever ran the tool -- the local Administrator
+        # -- and could not run at all from Backstage. Its two framework
+        # dependencies (VCLibs, Windows App Runtime) are checked and
+        # installed first when missing.
+        Install   = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            Install-CatalogMsixMachineWide -Context $Context -Id 'Microsoft.WindowsApp'
+        } }
+        Update    = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            Install-CatalogMsixMachineWide -Context $Context -Id 'Microsoft.WindowsApp'
+        } }
         Uninstall = @{ Engine = 'Custom'; Script = {
             param($Context)
             & $Context.Log "Removing the Windows App package for all users..."
@@ -312,11 +1018,12 @@ $script:AppManifest = @(
                 $prov | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
             }
         } }
-        Notes     = 'Microsoft''s remote desktop / Windows 365 / AVD client (MSIX). Install is per-user by nature; uninstall removes it for all users and de-provisions it.'
+        Notes     = 'Microsoft''s remote desktop / Windows 365 / AVD client (MSIX). Installed machine-wide: every user gets it at their next sign-in. Uninstall removes it for all users.'
     }
     @{
         Name     = 'Git'
         Category = 'Development'
+        VersionOf = @{ Arp = 'Git' }
         Detect   = {
             # DisplayName is EXACTLY 'Git' -- matched exactly on purpose.
             # A 'Git*' wildcard would also hit GitHub CLI, GitHub
@@ -337,6 +1044,7 @@ $script:AppManifest = @(
     @{
         Name     = 'GitHub CLI'
         Category = 'Development'
+        VersionOf = @{ Arp = 'GitHub CLI' }
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -351,6 +1059,12 @@ $script:AppManifest = @(
     @{
         Name     = 'Node.js'
         Category = 'Development'
+        VersionOf = @{ Arp = 'Node.js' }
+        # Update goes to the newest LTS by default (Aaron's call: an
+        # update means the latest version, 24 -> 26 included). The
+        # version dropdown also offers the newer builds of the INSTALLED
+        # major line (24.x), which winget publishes under a separate id.
+        VersionSources = @({ Get-NodeLineId })
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -362,12 +1076,20 @@ $script:AppManifest = @(
         # and receives fixes the longest. For the 'current' channel,
         # change the Id to OpenJS.NodeJS (both register ARP 'Node.js').
         Install   = @{ Engine = 'Winget'; Id = 'OpenJS.NodeJS.LTS' }
-        Uninstall = @{ Engine = 'Winget'; Id = 'OpenJS.NodeJS.LTS' }
+        # Uninstall by the MSI's own registration, not by winget id:
+        # winget files an installed Node under its versioned id, so
+        # 'uninstall --id OpenJS.NodeJS.LTS' finds nothing once the LTS
+        # line has moved on (same matching problem as updates).
+        Uninstall = @{ Engine = 'MsiRegistry'; DisplayNameLike = 'Node.js' }
         Notes     = 'Node.js LTS (MSI; machine-wide). Includes npm.'
     }
     @{
         Name     = 'Visual C++ Redistributables'
         Category = 'Runtimes'
+        # Shown version = the unified 2015+ runtime (x64), the one that
+        # actually moves; the older runtimes are frozen.
+        VersionOf = @{ Arp = @('Microsoft Visual C++ 20??-20?? Redistributable (x64)*', 'Microsoft Visual C++ v14*x64*') }
+        LatestId  = 'Microsoft.VCRedist.2015+.x64'
         # The full set still in active use on Windows 10/11: 2010, 2012,
         # 2013 and the unified 2015+ (2015-2022), each in x64 AND x86 --
         # eight packages behind one checkbox. 2005/2008 are end-of-life
@@ -446,6 +1168,7 @@ $script:AppManifest = @(
     @{
         Name     = '.NET Desktop Runtime 10'
         Category = 'Runtimes'
+        VersionOf = @{ Arp = 'Microsoft Windows Desktop Runtime - 10.*' }
         # Version-specific on purpose: modern .NET majors are NOT
         # backward compatible (an app built for 8 cannot run on 10), so
         # this detects and manages major version 10 exactly. 10 is the
@@ -469,6 +1192,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Java (Temurin JRE)'
         Category = 'Runtimes'
+        VersionOf = @{ Arp = 'Eclipse Temurin JRE*25*' }
         # Eclipse Temurin, NOT Oracle, on purpose (Aaron's call,
         # 2026-11-18): Oracle's JRE carries commercial licensing;
         # Temurin is the free OpenJDK build and functionally equivalent
@@ -490,6 +1214,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Logi Options+'
         Category = 'Utilities'
+        VersionOf = @{ Arp = 'Logi Options+*' }
         # 'Logi Options+*' ONLY -- never 'Logitech Options*', which would
         # false-positive on the legacy 'Logitech Options' app.
         Detect   = {
@@ -511,6 +1236,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Claude'
         Category = 'Utilities'
+        VersionOf = @{ Appx = @('Claude') }
         # Anthropic's official enterprise method, not winget: Claude
         # Desktop is an MSIX (package name exactly 'Claude'), per-user by
         # nature; the supported machine-wide install is PROVISIONING the
@@ -520,7 +1246,7 @@ $script:AppManifest = @(
         # this tool's update path by design.
         Detect   = {
             [bool]((Get-AppxPackage -AllUsers -Name 'Claude' -ErrorAction SilentlyContinue) -or
-                   (Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+                   (Get-ProvisionedPackages |
                        Where-Object { $_.DisplayName -eq 'Claude' }))
         }
         Install   = @{ Engine = 'Custom'; Script = {
@@ -568,6 +1294,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Adobe Acrobat Reader'
         Category = 'Utilities'
+        VersionOf = @{ ProductCodes = @('{AC76BA86-1033-FF00-7760-BC15014EA700}', '{AC76BA86-1033-1033-7760-BC15014EA700}') }
         # Detection by Reader's STABLE MSI product code, not DisplayName:
         # since Adobe unified the product line, Reader's ARP entry shows
         # 'Adobe Acrobat (64-bit)' -- the SAME name a licensed Acrobat
@@ -598,6 +1325,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Dell Command Update'
         Category = 'Utilities'
+        VersionOf = @{ Arp = 'Dell Command | Update*' }
         # 'Dell Command | Update*' covers both ARP spellings (classic and
         # 'for Windows Universal') without matching other Dell Command
         # tools (Monitor, Configure...). The pipe is literal in -like.
@@ -620,6 +1348,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Office (Microsoft 365)'
         Category = 'Microsoft Office'
+        VersionOf = @{ Arp = '*Microsoft 365 Apps*' }
         # ARP shows 'Microsoft 365 Apps for business - en-us'. The 'Apps'
         # word is in the pattern so unrelated 'Microsoft 365 ...' entries
         # (Copilot etc.) never match.
@@ -639,6 +1368,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Office Suite 2021'
         Category = 'Microsoft Office'
+        VersionOf = @{ Arp = '*Office LTSC*2021*' }
         # ARP shows 'Microsoft Office LTSC Professional Plus 2021 -
         # en-us'; the two-wildcard pattern covers Standard too. (v1's
         # '*Office LTSC 2021*' pattern never matched this contiguously --
@@ -660,6 +1390,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Project Professional 2021'
         Category = 'Microsoft Office'
+        VersionOf = @{ Arp = '*Microsoft Project*' }
         # Per Microsoft, Project/Visio are separate products from Office
         # and coexist with either Office track with no known conflict
         # (v1-documented) -- no mutual-exclusion caution needed here.
@@ -677,6 +1408,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Visio Professional 2021'
         Category = 'Microsoft Office'
+        VersionOf = @{ Arp = '*Microsoft Visio*' }
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -691,6 +1423,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Outlook Classic'
         Category = 'Microsoft Office'
+        VersionOf = @{ Arp = '*Microsoft Outlook*' }
         # Odt engine, NOT v1's share-hosted exe: that exe was Microsoft's
         # per-app C2R web installer (OfficeSetup.exe renamed), which
         # installs the ODT product OutlookRetail on the Current channel
@@ -713,6 +1446,10 @@ $script:AppManifest = @(
     @{
         Name     = 'ConnectWise Automate Agent'
         Category = 'Agents'
+        VersionOf = {
+            $exe = Join-Path $env:windir 'LTSvc\LTSvc.exe'
+            if (Test-Path -LiteralPath $exe) { (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion }
+        }
         # Variants: one Automate SITE per subfolder of AllConnectWiseAgents,
         # each holding that site's Agent_Install.msi + Agent_Install.mst
         # (the TRANSFORM carries the site config -- both are required).
@@ -845,6 +1582,7 @@ $script:AppManifest = @(
     @{
         Name     = 'ZAC'
         Category = 'Communications'
+        VersionOf = @{ Arp = 'ZAC' }
         # DisplayName is EXACTLY 'ZAC' (confirmed on a real machine), and
         # modern ZAC registers as an MSI (MsiExec /I{GUID}) -- the v1-era
         # NSIS/Inno guesswork no longer applies.
@@ -869,6 +1607,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Adobe Acrobat Pro'
         Category = 'Utilities'
+        VersionOf = @{ ProductCodes = @('{AC76BA86-1033-FFFF-7760-BC15014EA700}') }
         # GUID-keyed, like the Reader entry: Pro and Reader BOTH display
         # 'Adobe Acrobat (64-bit)', but Pro's product code uses FFFF in
         # the language field (CONFIRMED on a licensed RWW machine) where
@@ -889,6 +1628,7 @@ $script:AppManifest = @(
     @{
         Name     = 'MXAdmin'
         Category = 'Communications'
+        VersionOf = @{ Arp = 'MXAdmin*' }
         # DisplayName confirmed: 'MXAdmin version 19.0.20' (Inno Setup --
         # its unins000.exe under Program Files (x86)\Zultys is the one
         # that confused v1's ZAC work).
@@ -936,6 +1676,7 @@ $script:AppManifest = @(
     @{
         Name     = 'Cisco Secure Client (VPN)'
         Category = 'Agents'
+        VersionOf = @{ Arp = 'Cisco Secure Client - AnyConnect VPN*' }
         # PRESENCE detection, deliberately different from the SecureConnect
         # README's health check (profile + service RUNNING): a stopped
         # service would make an installed client read 'not installed' in
