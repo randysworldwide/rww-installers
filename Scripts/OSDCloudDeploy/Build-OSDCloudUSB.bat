@@ -2,7 +2,7 @@
 REM =====================================================================
 REM  RANDYS OSDCloud USB builder -- PRODUCTION launcher
 REM  This one file is all a tech needs. It downloads the current
-REM  builder (Scripts\OSDCloudUSB in the rww-installers repo, main
+REM  builder (Scripts\OSDCloudDeploy in the rww-installers repo, main
 REM  branch) into %TEMP%\RWW-OSDCloudUSB\Package and opens its window
 REM  as administrator. Because it always pulls from GitHub, updating
 REM  the repo updates every tech's builder.
@@ -13,7 +13,7 @@ REM  or before they are on GitHub), use Build-OSDCloudUSB-Test.bat.
 REM =====================================================================
 setlocal
 set "ZIPURL=https://github.com/randysworldwide/rww-installers/archive/refs/heads/main.zip"
-set "SUBPATH=Scripts\OSDCloudUSB"
+set "SUBPATH=Scripts\OSDCloudDeploy"
 set "APPDIR=%TEMP%\RWW-OSDCloudUSB"
 set "PKG=%APPDIR%\Package"
 
