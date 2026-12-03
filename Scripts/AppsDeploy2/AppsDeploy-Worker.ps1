@@ -24,6 +24,9 @@
       ::STEP::<i>/<n>::<app name>::<Install|Uninstall|Update|Repair>   (machine line)
       ::RESULT::<app name>::<OK|FAILED>                  (machine line)
       ::DONE::<overall exit code>                        (machine line)
+      ::RESTART::<app names>                             (machine line)
+        Written just before ::DONE:: when a finished step said the PC
+        must be restarted to complete it.
       ::ASK::<n>::<app name>                             (machine line)
         A step failed because Windows Installer was busy with another
         installation (1618). The front-end asks the tech whether to try
@@ -47,7 +50,10 @@
       { "Interactive": false, "Steps": [ {"Name":"...","Action":"Install"} ] }
     An Update step may carry "Version" (the exact version to go to) and
     "VersionId" (the winget package id that version is published under);
-    without them an update goes to the newest version.
+    without them an update goes to the newest version. It may also
+    carry "Expect": the version the menu showed as the result (the
+    newest, or the one picked). An update that leaves the app below
+    that, with its version unchanged, is a failure.
     A step may carry "Interactive": true (the row's wrench in the GUI),
     which shows the vendor's own installer window for THAT step; the
     top-level flag still forces every step interactive (kept for jobs
@@ -442,6 +448,10 @@ function Invoke-ProcessStep {
                 # A child (winget) reporting that the installer IT ran
                 # hit the one-install-at-a-time lock.
                 if ($l -match 'exit code:?\s*1618\b' -or $l -match 'Another installation is already in progress') { $script:InstallerBusy = $true }
+                # ...or that the install needs a restart to finish
+                # (CONFIRMED wording from winget after an Acrobat Reader
+                # update: 'Restart your PC to finish installation.').
+                if ($l -match '(?i)restart your (pc|computer|device) to finish|(restart|reboot) (is )?(required|needed)') { $script:RestartNeeded = $true }
             }
         }
     }
@@ -468,6 +478,9 @@ function Invoke-ProcessStep {
         # bundles); -1978334974 = winget's wrapper for the same thing.
         # The step loop reads this flag to offer a retry.
         if ($exitVal -in @(1618, -1978334974)) { $script:InstallerBusy = $true }
+        # 3010 / 1641 = Windows Installer 'restart required' / 'restart
+        # started'; the other two are winget's restart-needed codes.
+        if ($exitVal -in @(3010, 1641, -1978334967, -1978334966)) { $script:RestartNeeded = $true }
     }
 
     Start-Sleep -Milliseconds 300   # let the child's last buffered writes land
@@ -543,6 +556,62 @@ function Request-BusyRetry {
         }
     }
     return 'AUTO'
+}
+
+function Invoke-WingetFromCatalog {
+    # Installs one exact package version by handing winget that
+    # version's catalog entry (its manifest files, fetched from the
+    # public winget catalog) instead of letting it look the version up
+    # in its own index. For a winget whose index is behind (CONFIRMED on
+    # WSWA1ITG070: after a clean 'source update' it still offered Node
+    # 26.13.1 and Acrobat Reader 26.003.22110 with newer versions
+    # published). winget still does the download, the hash check and the
+    # silent install. Returns winget's exit code, or $null when it never
+    # got that far.
+    param([string]$Winget, [string]$Id, [string]$Version, [string]$Mode, [bool]$Interactive, [bool]$MachineScope)
+    $dir = Join-Path $StageRoot ('Manifest\' + $Id + '\' + $Version)
+    try {
+        $parts = $Id.Split('.')
+        $base = $parts[0].Substring(0, 1).ToLower() + '/' + ($parts -join '/') + '/' + $Version + '/'
+        $verText = Get-WingetCatalogText -Path ($base + $Id + '.yaml')
+        $locale = if ($verText -match '(?m)^DefaultLocale:\s*(\S+)') { $Matches[1].Trim('"', "'") } else { 'en-US' }
+        $files = [ordered]@{}
+        $files[$Id + '.yaml'] = $verText
+        $files[$Id + '.installer.yaml'] = Get-WingetCatalogText -Path ($base + $Id + '.installer.yaml')
+        $files[$Id + '.locale.' + $locale + '.yaml'] = Get-WingetCatalogText -Path ($base + $Id + '.locale.' + $locale + '.yaml')
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -Path $dir -ItemType Directory -Force | Out-Null
+        foreach ($k in $files.Keys) { [System.IO.File]::WriteAllText((Join-Path $dir $k), [string]$files[$k]) }
+    } catch {
+        Write-Log "Could not read the catalog entry for $Id $Version ($($_.Exception.Message))." 'ERROR'
+        return $null
+    }
+
+    # winget only accepts manifest files from disk while its
+    # 'LocalManifestFiles' admin setting is on. Turn it on for this one
+    # command if it is off, and put it back afterwards.
+    $wasOn = $false
+    try {
+        $cfg = (@(& $Winget settings export 2>$null) -join "`n") | ConvertFrom-Json
+        $wasOn = [bool]$cfg.adminSettings.LocalManifestFiles
+    } catch {}
+    if (-not $wasOn) {
+        $en = Invoke-ProcessStep -FilePath $Winget -Arguments 'settings --enable LocalManifestFiles'
+        if ($en -ne 0) {
+            Write-Log "winget would not allow local manifest files (exit $en) -- a policy may forbid it. The update cannot be applied this way." 'ERROR'
+            return $null
+        }
+    }
+    try {
+        $mfArgs = @('install', '--manifest', ('"' + $dir + '"'), $Mode, '--accept-source-agreements', '--accept-package-agreements', '--force')
+        if (-not $Interactive) { $mfArgs += '--disable-interactivity' }
+        if ($MachineScope) { $mfArgs += @('--scope', 'machine') }
+        $code = Invoke-ProcessStep -FilePath $Winget -Arguments ($mfArgs -join ' ')
+        if ($null -ne $code) { Write-Log "winget install exit code: $code" }
+        return $code
+    } finally {
+        if (-not $wasOn) { [void](Invoke-ProcessStep -FilePath $Winget -Arguments 'settings --disable LocalManifestFiles') }
+    }
 }
 
 function Invoke-LoggedDownload {
@@ -672,7 +741,7 @@ function Invoke-EngineSpec {
     # through -- Invoke-AppAction's detection-based verification is the
     # single arbiter of success, so these returns carry no verdict.
     param([hashtable]$App, [hashtable]$Spec, [string]$Action, [bool]$Interactive, [string]$Variant,
-          [string]$TargetVersion, [string]$TargetId)
+          [string]$TargetVersion, [string]$TargetId, [string]$ExpectVersion)
 
     switch ($Spec.Engine) {
 
@@ -744,10 +813,47 @@ function Invoke-EngineSpec {
             $hint = if ($null -ne $code) { Get-WingetErrorHint -Code $code } else { $null }
             if ($hint) { Write-Log "winget: $hint" 'WARN' }
 
-            # 'No applicable update' is SUCCESS for an update run, not an
-            # error: the app is simply current already.
+            # 'No applicable update' normally just means the app is
+            # current. But when the menu's own reading of winget's
+            # published index says a newer version exists, winget is the
+            # one that is behind (CONFIRMED on WSWA1ITG070: Acrobat
+            # Reader and Node.js both answered 'no available upgrade'
+            # with a newer version published, and the run reported
+            # success). Its local copy of the index is the usual
+            # suspect, so: refresh the source and ask again; if it still
+            # says no, install the package over the top.
             if ($Action -eq 'Update' -and $code -eq -1978335189) {
-                Write-Log "Already up to date -- winget has no newer version."
+                $haveNow = $null
+                try { Update-ArpCache; $haveNow = Get-AppInstalledVersion -App $App } catch {}
+                $behind = [bool]($ExpectVersion -and $haveNow -and ((Compare-VersionLoose $haveNow $ExpectVersion) -lt 0))
+                if (-not $behind) {
+                    Write-Log "Already up to date -- winget has no newer version."
+                } else {
+                    Write-Log "winget says there is nothing newer, but version $ExpectVersion is published and $haveNow is installed -- this winget's copy of the package index is behind." 'WARN'
+                    # Evidence for the log: the index package this
+                    # account has (its version number is its build date).
+                    try {
+                        $srcPkg = Get-AppxPackage -Name 'Microsoft.Winget.Source' -ErrorAction SilentlyContinue | Sort-Object { [version]$_.Version } | Select-Object -Last 1
+                        if ($srcPkg) { Write-Log "winget's index package for this account: Microsoft.Winget.Source $($srcPkg.Version) (the number is its build date, yyyy.mmdd)." }
+                        else { Write-Log "No Microsoft.Winget.Source index package is registered for this account." 'WARN' }
+                    } catch {}
+                    Write-Log "Refreshing winget's sources and asking again."
+                    $suCode = Invoke-ProcessStep -FilePath $winget -Arguments 'source update --disable-interactivity'
+                    if ($null -ne $suCode -and $suCode -ne 0) { Write-Log "winget source update exit code: $suCode" 'WARN' }
+                    $code = Invoke-ProcessStep -FilePath $winget -Arguments ($wgArgs -join ' ')
+                    if ($null -ne $code) { Write-Log "winget exit code: $code" }
+                    if ($code -eq -1978335189) {
+                        # winget still cannot see the version. Hand it
+                        # that version's own catalog entry instead of
+                        # relying on its index: same engine, same
+                        # installer, same hash check.
+                        $wantVer = if ($TargetVersion) { $TargetVersion } else { $ExpectVersion }
+                        Write-Log "winget still offers no upgrade. Giving it the catalog entry for $wgId $wantVer directly." 'WARN'
+                        $code = Invoke-WingetFromCatalog -Winget $winget -Id $wgId -Version $wantVer -Mode $mode -Interactive $Interactive -MachineScope (-not ($Spec.ContainsKey('MachineScope') -and -not $Spec.MachineScope))
+                    }
+                    $hint = if ($null -ne $code) { Get-WingetErrorHint -Code $code } else { $null }
+                    if ($hint) { Write-Log "winget: $hint" 'WARN' }
+                }
             }
 
             # Source-problem auto-recovery, an escalation ladder
@@ -1115,7 +1221,7 @@ function Invoke-EngineSpec {
 function Invoke-AppAction {
     # Returns $true on success. Detection (not any exit code) decides.
     param([hashtable]$App, [string]$Action, [bool]$Interactive, [string]$Variant,
-          [string]$TargetVersion, [string]$TargetId)
+          [string]$TargetVersion, [string]$TargetId, [string]$ExpectVersion)
 
     $spec = if ($Action -eq 'Update') {
         # An explicit Update spec wins; otherwise a Winget-installed app
@@ -1155,10 +1261,10 @@ function Invoke-AppAction {
         if ($verBefore) { Write-Log "Installed version before the update: $verBefore" }
     }
 
-    Invoke-EngineSpec -App $App -Spec $spec -Action $Action -Interactive $Interactive -Variant $Variant -TargetVersion $TargetVersion -TargetId $TargetId
+    Invoke-EngineSpec -App $App -Spec $spec -Action $Action -Interactive $Interactive -Variant $Variant -TargetVersion $TargetVersion -TargetId $TargetId -ExpectVersion $ExpectVersion
 
+    $verAfter = $null
     if ($Action -eq 'Update') {
-        $verAfter = $null
         try { Update-ArpCache; $verAfter = Get-AppInstalledVersion -App $App } catch {}
         if ($verBefore -and $verAfter) {
             if ($verAfter -ne $verBefore) {
@@ -1188,6 +1294,18 @@ function Invoke-AppAction {
         return $false
     }
 
+    # And for an update that was expected to move the version (the menu
+    # showed a newer one, or the tech picked one): 'still installed' is
+    # not success if the version never changed (CONFIRMED: three updates
+    # that did nothing were all reported as succeeded).
+    if ($Action -eq 'Update' -and $ExpectVersion -and $verAfter -and ((Compare-VersionLoose $verAfter $ExpectVersion) -lt 0)) {
+        if ($verAfter -eq $verBefore) {
+            Write-Log "$($App.Name) Update FAILED: it is still at $verAfter -- version $ExpectVersion is available but was not applied (see above for why)." 'ERROR'
+            return $false
+        }
+        Write-Log "$($App.Name) moved to $verAfter, short of the expected $ExpectVersion." 'WARN'
+    }
+
     if ($Action -in @('Uninstall', 'Update', 'Repair')) { Restore-ExplorerIfKilled }
 
     # --- Verification: detection is the ground truth ---
@@ -1207,7 +1325,8 @@ function Invoke-AppAction {
         }
     }
     if ($nowPresent -eq $wantPresent) {
-        Write-Log "$($App.Name) ${Action}: verified by detection." 'SUCCESS'
+        $restartNote = if ($script:RestartNeeded -and $Action -ne 'Uninstall') { ' RESTART NEEDED to finish it.' } elseif ($script:RestartNeeded) { ' RESTART NEEDED to finish the removal.' } else { '' }
+        Write-Log "$($App.Name) ${Action}: verified by detection.$restartNote" 'SUCCESS'
         return $true
     } else {
         $why = switch ($Action) {
@@ -1296,6 +1415,7 @@ Write-Log ("Plan: " + (($steps | ForEach-Object { "$($_.Action) $($_.Name)$(if (
 if ($interactive) { Write-Log "Interactive mode is ON for the whole job -- installer UIs will be shown instead of running silently." 'WARN' }
 
 $anyFailed = $false
+$restartApps = @()
 $i = 0
 foreach ($step in $steps) {
     $i++
@@ -1348,7 +1468,8 @@ foreach ($step in $steps) {
     $autoRetried = $false
     while ($true) {
         $script:InstallerBusy = $false
-        $ok = Invoke-AppAction -App $app -Action $step.Action -Interactive:$stepInteractive -Variant ([string]$step.Variant) -TargetVersion ([string]$step.Version) -TargetId ([string]$step.VersionId)
+        $script:RestartNeeded = $false
+        $ok = Invoke-AppAction -App $app -Action $step.Action -Interactive:$stepInteractive -Variant ([string]$step.Variant) -TargetVersion ([string]$step.Version) -TargetId ([string]$step.VersionId) -ExpectVersion ([string]$step.Expect)
         if ($ok -or -not $script:InstallerBusy) { break }
         if ($autoRetried) {
             Write-Log "Windows Installer was still busy on the unattended retry -- leaving $($app.Name) as failed. Run it again from the menu once the other installation is done." 'ERROR'
@@ -1367,11 +1488,16 @@ foreach ($step in $steps) {
         }
         Write-Machine "::STEP::$i/$($steps.Count)::$($step.Name)::$($step.Action)"
     }
+    if ($ok -and $script:RestartNeeded) { $restartApps += $step.Name }
     Write-Machine "::RESULT::$($step.Name)::$(if ($ok) { 'OK' } else { 'FAILED' })"
     if (-not $ok) { $anyFailed = $true }
 }
 
 Write-Log ""
 Write-Log "=== Run complete. $(if ($anyFailed) { 'One or more steps FAILED -- see above.' } else { 'All steps succeeded.' }) ===" $(if ($anyFailed) { 'ERROR' } else { 'SUCCESS' })
+if ($restartApps.Count -gt 0) {
+    Write-Log "RESTART NEEDED: restart this PC to finish $($restartApps -join ', ')." 'WARN'
+    Write-Machine "::RESTART::$($restartApps -join ', ')"
+}
 Write-Machine "::DONE::$(if ($anyFailed) { 1 } else { 0 })"
 exit $(if ($anyFailed) { 1 } else { 0 })

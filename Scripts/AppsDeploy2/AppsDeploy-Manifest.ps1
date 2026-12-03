@@ -594,6 +594,66 @@ function ConvertFrom-WingetInstallerYaml {
     }
 }
 
+function Get-WingetCatalogText {
+    # Fetches one file from the public winget catalog on GitHub
+    # (microsoft/winget-pkgs) and returns its text; throws when it
+    # cannot. A published version's file never changes, so each one is
+    # kept on disk after the first read. GitHub rate-limits anonymous
+    # reads per public IP address (CONFIRMED: a Windows App update got
+    # '429 Too Many Requests'), so a refused read is tried through
+    # GitHub's API address, which is limited separately, and then once
+    # more after a wait.
+    param([string]$Path)
+    $cacheDir = Join-Path $env:ProgramData 'RWW\AppsDeploy\Cache\Catalog'
+    $cacheFile = Join-Path $cacheDir (($Path -replace '[\\/:*?"<>|]', '_'))
+    if (Test-Path -LiteralPath $cacheFile) {
+        $cached = [System.IO.File]::ReadAllText($cacheFile)
+        if ($cached -match 'PackageIdentifier:') { return $cached }
+    }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    $fetch = {
+        param([string]$Url, [string]$Accept)
+        $rq = [System.Net.HttpWebRequest]::Create($Url)
+        $rq.UserAgent = 'RWW-AppsDeploy/2'
+        $rq.Timeout = 20000
+        if ($Accept) { $rq.Accept = $Accept }
+        $rs = $rq.GetResponse()
+        try {
+            $rd = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $rd.ReadToEnd()
+        } finally { $rs.Close() }
+    }
+    $rawUrl = 'https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/' + $Path
+    $apiUrl = 'https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/' + $Path + '?ref=master'
+    $attempts = @(
+        @{ Url = $rawUrl; Accept = ''; Wait = 0 },
+        @{ Url = $apiUrl; Accept = 'application/vnd.github.raw'; Wait = 0 },
+        @{ Url = $rawUrl; Accept = ''; Wait = 20 }
+    )
+    $text = $null
+    $lastError = $null
+    foreach ($a in $attempts) {
+        if ($a.Wait) { Start-Sleep -Seconds $a.Wait }
+        try {
+            $text = [string](& $fetch $a.Url $a.Accept)
+            if ($text -match 'PackageIdentifier:') { break }
+            $lastError = 'the reply was not a catalog entry'
+            $text = $null
+        } catch {
+            $lastError = $_.Exception.Message
+            # Only a rate limit or a server-side error is worth another
+            # try; 'not found' and the like are final.
+            if ($lastError -notmatch '\((429|403|5\d\d)\)|timed out|could not be resolved|Unable to connect') { break }
+        }
+    }
+    if (-not $text) { throw $lastError }
+    try {
+        if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -Path $cacheDir -ItemType Directory -Force | Out-Null }
+        [System.IO.File]::WriteAllText($cacheFile, $text)
+    } catch {}
+    return $text
+}
+
 function Get-WingetCatalogInstaller {
     # Reads one package version's installer manifest from the public
     # winget catalog on GitHub. Returns the parsed fields, or $null
@@ -603,16 +663,7 @@ function Get-WingetCatalogInstaller {
     try {
         $parts = $Id.Split('.')
         $path = $parts[0].Substring(0, 1).ToLower() + '/' + ($parts -join '/') + '/' + $Version + '/' + $Id + '.installer.yaml'
-        $url = 'https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/' + $path
-        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
-        $rq = [System.Net.HttpWebRequest]::Create($url)
-        $rq.UserAgent = 'RWW-AppsDeploy/2'
-        $rq.Timeout = 20000
-        $rs = $rq.GetResponse()
-        try {
-            $rd = New-Object System.IO.StreamReader($rs.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            $text = $rd.ReadToEnd()
-        } finally { $rs.Close() }
+        $text = Get-WingetCatalogText -Path $path
         $m = ConvertFrom-WingetInstallerYaml -Text $text -Arch $Arch
         if ($null -eq $m -or -not $m.Url) { $script:CatalogError = "the catalog entry for $Id $Version lists no installer"; return $null }
         return $m
@@ -786,6 +837,7 @@ $script:Profiles = @(
             'VLC Media Player',
             'Windows App',
             'Windows Terminal',
+            'RPS and Reporting Center Shortcuts',
             'Microsoft VS Code'
         )
     }
@@ -809,6 +861,7 @@ $script:Profiles = @(
             'VLC Media Player',
             'Windows App',
             'Windows Terminal',
+            'RPS and Reporting Center Shortcuts',
             'Git',
             'GitHub CLI',
             'Microsoft VS Code',
@@ -1721,5 +1774,69 @@ $script:AppManifest = @(
         # gets refreshed by the next install.
         Uninstall = @{ Engine = 'MsiRegistry'; DisplayNameLike = 'Cisco Secure Client - AnyConnect VPN*' }
         Notes     = 'Core VPN only (Umbrella lapsed). Installs RWW''s prebuilt SecureConnect bundle: client + RWW VPN profile in one step.'
+    }
+    @{
+        Name     = 'RPS and Reporting Center Shortcuts'
+        Category = 'Utilities'
+        # Not software: Remote Desktop (.rdp) shortcuts for RPS and the
+        # Reporting Center, copied from the share to the PUBLIC desktop
+        # so every user of the machine gets them. Every .rdp file in the
+        # share folder is copied, so replacing a file there (say, after
+        # a server rename) needs no change here as long as the names
+        # still start with 'RPS' and 'Reporting Center'.
+        # No VersionOf: there is no version to show.
+        Detect   = {
+            $desk = Join-Path $env:PUBLIC 'Desktop'
+            [bool]((Get-ChildItem -LiteralPath $desk -Filter 'RPS*.rdp' -File -ErrorAction SilentlyContinue) -and
+                   (Get-ChildItem -LiteralPath $desk -Filter 'Reporting Center*.rdp' -File -ErrorAction SilentlyContinue))
+        }
+        # Always copies with overwrite, so a repair (the wrench) refreshes
+        # shortcuts that have gone stale.
+        Install   = @{ Engine = 'Custom'; NeedsShare = $true; Script = {
+            param($Context)
+            $bases = @(
+                '\\svazdfs001\systems$\Software\RPS-ReportingCenter',
+                '\\10.1.0.5\systems$\Software\RPS-ReportingCenter'
+            )
+            $src = $null
+            foreach ($b in $bases) {
+                if (Test-Path -LiteralPath $b -ErrorAction SilentlyContinue) { $src = $b; break }
+            }
+            if (-not $src) {
+                & $Context.Log "Could not reach the shortcut folder on the share. Checked: $($bases -join ', ')" 'ERROR'
+                return
+            }
+            $files = @(Get-ChildItem -LiteralPath $src -Filter '*.rdp' -File -ErrorAction SilentlyContinue)
+            if ($files.Count -eq 0) {
+                & $Context.Log "No .rdp files were found in $src." 'ERROR'
+                return
+            }
+            $desk = Join-Path $env:PUBLIC 'Desktop'
+            if (-not (Test-Path -LiteralPath $desk)) { New-Item -Path $desk -ItemType Directory -Force | Out-Null }
+            foreach ($f in $files) {
+                try {
+                    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $desk $f.Name) -Force -ErrorAction Stop
+                    & $Context.Log "Copied to the Public desktop: $($f.Name)"
+                } catch {
+                    & $Context.Log "Could not copy $($f.Name): $($_.Exception.Message)" 'ERROR'
+                }
+            }
+        } }
+        # Local only -- no share needed to remove them.
+        Uninstall = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            $desk = Join-Path $env:PUBLIC 'Desktop'
+            foreach ($pattern in @('RPS*.rdp', 'Reporting Center*.rdp')) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $desk -Filter $pattern -File -ErrorAction SilentlyContinue)) {
+                    try {
+                        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                        & $Context.Log "Removed from the Public desktop: $($f.Name)"
+                    } catch {
+                        & $Context.Log "Could not remove $($f.Name): $($_.Exception.Message)" 'ERROR'
+                    }
+                }
+            }
+        } }
+        Notes     = 'Remote Desktop shortcuts for RPS and the Reporting Center, on the Public desktop for every user. Needed on every PC.'
     }
 )

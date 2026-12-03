@@ -662,6 +662,7 @@ $script:AeroResources
         RunStart      = (Get-Date)
         LastOutputAt  = (Get-Date)
         AskId         = 0
+        RestartApps   = ''
         AskRemaining  = 0
     }
 
@@ -709,6 +710,10 @@ $script:AeroResources
         if ($line -match '^::DONE::(\d+)$') {
             $state.Done = $true
             $state.DoneCode = [int]$Matches[1]
+            return
+        }
+        if ($line -match '^::RESTART::(.+)$') {
+            $state.RestartApps = $Matches[1]
             return
         }
         if ($line -match '^::ASK::(\d+)::(.+)$') {
@@ -806,6 +811,10 @@ $script:AeroResources
         $askTimer.Stop(); $retryPanel.Visibility = 'Collapsed'; $state.AskId = 0
         $header.Text = if ($state.DoneCode -eq 0) { 'All changes completed successfully.' } else { 'Finished with failures -- review the log above.' }
         $sub.Text = "$($state.OkCount) succeeded, $($state.FailCount) failed"
+        if ($state.RestartApps) {
+            $sub.Text += "  --  RESTART NEEDED to finish: $($state.RestartApps)"
+            if ($state.DoneCode -eq 0) { $header.Text = 'All changes completed -- restart this PC to finish.' }
+        }
         $footer.Text = "Full log: $logFile"
         & $setDot ($(if ($state.DoneCode -eq 0 -and $state.FailCount -eq 0) { 'ok' } else { 'fail' }))
         $el = (Get-Date) - $state.RunStart
@@ -1806,6 +1815,13 @@ $script:AeroResources
             if ($updateTarget[$n]) {
                 $step.Version = [string]$updateTarget[$n].Version
                 $step.VersionId = [string]$updateTarget[$n].Id
+                $step.Expect = [string]$updateTarget[$n].Version
+            } else {
+                # What the row showed as available: the worker fails the
+                # step if the app is still below this afterwards.
+                $eApp = $apps | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+                $eId = if ($eApp) { Get-AppLatestId $eApp } else { $null }
+                if ($eId -and $latestVer[$eId]) { $step.Expect = [string]$latestVer[$eId] }
             }
             $steps += $step
         }
@@ -1971,6 +1987,7 @@ function Invoke-ConsoleRun {
                     continue
                 }
                 if ($line -match '^::RESULT::') { continue }
+                if ($line -match '^::RESTART::') { continue }
                 if ($line -match '^::DONE::(\d+)$') { $done = $true; $doneCode = [int]$Matches[1]; continue }
                 if ($line -match '^::ASK::(\d+)::(.+)$') {
                     # Another installation is in progress: ask whether to
@@ -2266,7 +2283,12 @@ function Show-ConsoleMenu {
             }
             foreach ($n2 in $updates) {
                 $step = @{ Name = $n2; Action = 'Update' }
-                if ($updTarget[$n2]) { $step.Version = [string]$updTarget[$n2].Version; $step.VersionId = [string]$updTarget[$n2].Id }
+                if ($updTarget[$n2]) { $step.Version = [string]$updTarget[$n2].Version; $step.VersionId = [string]$updTarget[$n2].Id; $step.Expect = [string]$updTarget[$n2].Version }
+                else {
+                    $eApp = $apps | Where-Object { $_.Name -eq $n2 } | Select-Object -First 1
+                    $eId = if ($eApp) { Get-AppLatestId $eApp } else { $null }
+                    if ($eId -and $latest[$eId]) { $step.Expect = [string]$latest[$eId] }
+                }
                 $steps += $step
             }
             foreach ($n2 in $repairs) {
