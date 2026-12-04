@@ -393,13 +393,17 @@ function Invoke-ProcessStep {
         [string]$FilePath,
         [string]$Arguments,
         [int]$TimeoutSeconds = 1800,
+        # Optional: what to write to the log in place of the real
+        # arguments, for a command line that carries a secret (the
+        # SentinelOne site token).
+        [string]$LogArguments,
         # Optional: engines can supply a probe that reports progress for
         # children that print NOTHING (ODT/Click-to-Run). Called every
         # ProbeIntervalSeconds during the wait; exceptions are swallowed.
         [scriptblock]$ProgressProbe,
         [int]$ProbeIntervalSeconds = 30
     )
-    Write-Log "Running: $FilePath $Arguments" 'CMD'
+    Write-Log "Running: $FilePath $(if ($LogArguments) { $LogArguments } else { $Arguments })" 'CMD'
 
     $outFile = Join-Path $env:TEMP ('rww-out-' + [guid]::NewGuid().ToString('N') + '.txt')
     $errFile = Join-Path $env:TEMP ('rww-err-' + [guid]::NewGuid().ToString('N') + '.txt')
@@ -606,7 +610,21 @@ function Invoke-WingetFromCatalog {
         $mfArgs = @('install', '--manifest', ('"' + $dir + '"'), $Mode, '--accept-source-agreements', '--accept-package-agreements', '--force')
         if (-not $Interactive) { $mfArgs += '--disable-interactivity' }
         if ($MachineScope) { $mfArgs += @('--scope', 'machine') }
-        $code = Invoke-ProcessStep -FilePath $Winget -Arguments ($mfArgs -join ' ')
+        # winget marks an installer downloaded from a local manifest as
+        # 'from the Internet', and Windows then stops an .exe installer
+        # with an 'Open File - Security Warning' Run/Cancel box that a
+        # silent run just sits behind (CONFIRMED: VS Code and Acrobat
+        # Reader updates both waited on it; Node's .msi did not). The
+        # installer is the one named in Microsoft's catalog and winget
+        # has checked its hash, so tell Windows to skip that zone check
+        # for this one command. Child processes inherit the variable.
+        $oldZone = $env:SEE_MASK_NOZONECHECKS
+        $env:SEE_MASK_NOZONECHECKS = '1'
+        try {
+            $code = Invoke-ProcessStep -FilePath $Winget -Arguments ($mfArgs -join ' ')
+        } finally {
+            if ($null -eq $oldZone) { Remove-Item Env:SEE_MASK_NOZONECHECKS -ErrorAction SilentlyContinue } else { $env:SEE_MASK_NOZONECHECKS = $oldZone }
+        }
         if ($null -ne $code) { Write-Log "winget install exit code: $code" }
         return $code
     } finally {

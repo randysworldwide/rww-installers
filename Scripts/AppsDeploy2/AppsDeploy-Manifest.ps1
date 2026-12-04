@@ -829,6 +829,7 @@ $script:Profiles = @(
             'Visual C++ Redistributables',
             'Cisco Secure Client (VPN)',
             'ConnectWise Automate Agent',
+            'SentinelOne Agent',
             'Office (Microsoft 365)',
             'ZAC',
             'Google Chrome',
@@ -849,6 +850,7 @@ $script:Profiles = @(
             'Visual C++ Redistributables',
             'Cisco Secure Client (VPN)',
             'ConnectWise Automate Agent',
+            'SentinelOne Agent',
             'Office (Microsoft 365)',
             'MXAdmin',
             'ZAC',
@@ -1774,6 +1776,73 @@ $script:AppManifest = @(
         # gets refreshed by the next install.
         Uninstall = @{ Engine = 'MsiRegistry'; DisplayNameLike = 'Cisco Secure Client - AnyConnect VPN*' }
         Notes     = 'Core VPN only (Umbrella lapsed). Installs RWW''s prebuilt SecureConnect bundle: client + RWW VPN profile in one step.'
+    }
+    @{
+        Name     = 'SentinelOne Agent'
+        Category = 'Agents'
+        VersionOf = @{ Arp = 'Sentinel*' }
+        # The agent's service is the stable signal; its program folder is
+        # the backstop.
+        Detect   = {
+            if (Get-Service -Name 'SentinelAgent' -ErrorAction SilentlyContinue) { return $true }
+            [bool](Get-ChildItem -Path (Join-Path $env:ProgramFiles 'SentinelOne\Sentinel Agent *') -Directory -ErrorAction SilentlyContinue)
+        }
+        # SentinelOne's EXE installer from the share: '-t <site token>'
+        # enrols the agent in RANDYS's site, '-q' runs it silently (-q
+        # needs -t). The token is read from 'Site Token.txt' beside the
+        # installer at run time and is NEVER written to the log or the
+        # job file -- the logged command line shows a placeholder.
+        # The newest 'S1-Install-<version>.exe' in the folder is used, so
+        # a newer agent only has to be dropped on the share.
+        Install   = @{ Engine = 'Custom'; NeedsShare = $true; Script = {
+            param($Context)
+            $bases = @(
+                '\\svazdfs001\systems$\Software\SentinelOne EDR\Windows EDR Installer',
+                '\\10.1.0.5\systems$\Software\SentinelOne EDR\Windows EDR Installer'
+            )
+            $src = $null
+            foreach ($b in $bases) {
+                if (Test-Path -LiteralPath (Join-Path $b 'Site Token.txt') -ErrorAction SilentlyContinue) { $src = $b; break }
+            }
+            if (-not $src) {
+                & $Context.Log "Could not reach 'Site Token.txt' in the SentinelOne folder on the share. Checked: $($bases -join ', ')" 'ERROR'
+                return
+            }
+            $installer = @(Get-ChildItem -LiteralPath $src -Filter 'S1-Install-*.exe' -File -ErrorAction SilentlyContinue) |
+                Sort-Object { $m = [regex]::Match($_.BaseName, '\d+(\.\d+)+'); if ($m.Success) { [version]$m.Value } else { [version]'0.0' } } |
+                Select-Object -Last 1
+            if (-not $installer) {
+                & $Context.Log "No 'S1-Install-*.exe' installer was found in $src." 'ERROR'
+                return
+            }
+            $token = ''
+            try { $token = ([string](Get-Content -LiteralPath (Join-Path $src 'Site Token.txt') -Raw)).Trim() } catch {}
+            if (-not $token) {
+                & $Context.Log "'Site Token.txt' could not be read or is empty -- the agent cannot be enrolled without it." 'ERROR'
+                return
+            }
+            & $Context.Log "Site token read (its value is never logged). Installer: $($installer.Name)"
+            if (-not (Test-Path $Context.StageDir)) { New-Item -Path $Context.StageDir -ItemType Directory -Force | Out-Null }
+            $exe = Join-Path $Context.StageDir $installer.Name
+            Copy-Item -LiteralPath $installer.FullName -Destination $exe -Force
+            $code = Invoke-ProcessStep -FilePath $exe -Arguments ('-t "{0}" -q' -f $token) -LogArguments '-t "<site token>" -q' -TimeoutSeconds 1800
+            if ($null -ne $code) { & $Context.Log "SentinelOne installer exit code: $code" }
+            if ($code -eq 12) {
+                & $Context.Log "Exit code 12 from the SentinelOne installer usually means a restart is needed to finish." 'WARN'
+                $script:RestartNeeded = $true
+            }
+        } }
+        # Deliberately NOT removable from this tool. The agent is
+        # protected by anti-tamper: a local uninstall needs that agent's
+        # passphrase from the SentinelOne console, and an endpoint
+        # protection agent should not disappear because a box was
+        # unchecked. This step explains that and changes nothing, so it
+        # reports as failed.
+        Uninstall = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            & $Context.Log "SentinelOne is not uninstalled by this tool. It is protected by anti-tamper: remove it from the SentinelOne console (or get the agent's passphrase there and uninstall by hand). Nothing was changed." 'ERROR'
+        } }
+        Notes     = 'Endpoint protection (EDR). Needed on every PC. Installs from the share and enrols in the RANDYS site; cannot be uninstalled from this tool.'
     }
     @{
         Name     = 'RPS and Reporting Center Shortcuts'
