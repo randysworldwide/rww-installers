@@ -1787,11 +1787,13 @@ $script:AppManifest = @(
             if (Get-Service -Name 'SentinelAgent' -ErrorAction SilentlyContinue) { return $true }
             [bool](Get-ChildItem -Path (Join-Path $env:ProgramFiles 'SentinelOne\Sentinel Agent *') -Directory -ErrorAction SilentlyContinue)
         }
-        # SentinelOne's EXE installer from the share: '-t <site token>'
-        # enrols the agent in RANDYS's site, '-q' runs it silently (-q
-        # needs -t). The token is read from 'Site Token.txt' beside the
-        # installer at run time and is NEVER written to the log or the
-        # job file -- the logged command line shows a placeholder.
+        # RANDYS's SentinelOne installer from the share, run with NO
+        # arguments: that is how the team installs it by hand (from the
+        # Automate toolbox as SYSTEM), and it enrols the agent with no
+        # input. CONFIRMED on WSRMTEXC028: passing the standard
+        # '-t <token> -q' switches makes this EXE stop on a 'Command
+        # line option syntax error' box, so no switches and no site
+        # token are used here.
         # The newest 'S1-Install-<version>.exe' in the folder is used, so
         # a newer agent only has to be dropped on the share.
         Install   = @{ Engine = 'Custom'; NeedsShare = $true; Script = {
@@ -1802,30 +1804,20 @@ $script:AppManifest = @(
             )
             $src = $null
             foreach ($b in $bases) {
-                if (Test-Path -LiteralPath (Join-Path $b 'Site Token.txt') -ErrorAction SilentlyContinue) { $src = $b; break }
+                if (@(Get-ChildItem -LiteralPath $b -Filter 'S1-Install-*.exe' -File -ErrorAction SilentlyContinue).Count -gt 0) { $src = $b; break }
             }
             if (-not $src) {
-                & $Context.Log "Could not reach 'Site Token.txt' in the SentinelOne folder on the share. Checked: $($bases -join ', ')" 'ERROR'
+                & $Context.Log "No 'S1-Install-*.exe' installer could be reached on the share. Checked: $($bases -join ', ')" 'ERROR'
                 return
             }
             $installer = @(Get-ChildItem -LiteralPath $src -Filter 'S1-Install-*.exe' -File -ErrorAction SilentlyContinue) |
                 Sort-Object { $m = [regex]::Match($_.BaseName, '\d+(\.\d+)+'); if ($m.Success) { [version]$m.Value } else { [version]'0.0' } } |
                 Select-Object -Last 1
-            if (-not $installer) {
-                & $Context.Log "No 'S1-Install-*.exe' installer was found in $src." 'ERROR'
-                return
-            }
-            $token = ''
-            try { $token = ([string](Get-Content -LiteralPath (Join-Path $src 'Site Token.txt') -Raw)).Trim() } catch {}
-            if (-not $token) {
-                & $Context.Log "'Site Token.txt' could not be read or is empty -- the agent cannot be enrolled without it." 'ERROR'
-                return
-            }
-            & $Context.Log "Site token read (its value is never logged). Installer: $($installer.Name)"
+            & $Context.Log "Installer: $($installer.Name)"
             if (-not (Test-Path $Context.StageDir)) { New-Item -Path $Context.StageDir -ItemType Directory -Force | Out-Null }
             $exe = Join-Path $Context.StageDir $installer.Name
             Copy-Item -LiteralPath $installer.FullName -Destination $exe -Force
-            $code = Invoke-ProcessStep -FilePath $exe -Arguments ('-t "{0}" -q' -f $token) -LogArguments '-t "<site token>" -q' -TimeoutSeconds 1800
+            $code = Invoke-ProcessStep -FilePath $exe -TimeoutSeconds 1800
             if ($null -ne $code) { & $Context.Log "SentinelOne installer exit code: $code" }
             if ($code -eq 12) {
                 & $Context.Log "Exit code 12 from the SentinelOne installer usually means a restart is needed to finish." 'WARN'
