@@ -63,6 +63,10 @@ For winget apps: `winget upgrade --id <package>` (plus `--version <v>` when the 
 - **winget can only upgrade what it can match to the package id, and that matching is unreliable.** Several ids can share one installer: Node.js is published as `OpenJS.NodeJS.LTS` *and* per major (`OpenJS.NodeJS.24`), and winget files an installed copy under the versioned id — so `upgrade --id OpenJS.NodeJS.LTS` answers "No installed package found" for a Node that is plainly there. When an update gets that answer, the worker runs `winget install` of the same package over the top instead (the tool's own detection already proved the app is installed). Same engine, same package, different verb. Confirmed on a real machine: Node 24.14.0 → 26.13.1 this way.
 - **A version can live under a different id than the app's usual one.** Node 24.22.3 exists only under `OpenJS.NodeJS.24`. A manifest entry can list extra ids in `VersionSources`; the dropdown merges their versions, and a chosen version carries its id to the worker. Node's uninstall goes through its MSI registration for the same reason — `winget uninstall --id OpenJS.NodeJS.LTS` would not find it.
 
+- **winget can say "no available upgrade" when one exists.** Seen with Acrobat Reader and Node.js: the menu showed a newer version (read straight from winget's published index), but the winget client on the machine answered that nothing newer was available, even right after a clean `winget source update`. The account's index package was two days old and `winget source update` reported "Done" without replacing it; why is not established. The worker logs the version of the account's index package (`Microsoft.Winget.Source`, numbered by build date), refreshes the sources and asks again. If winget still says no, the worker fetches that version's manifest files from the public winget catalog on GitHub and runs `winget install --manifest` on them, so winget installs the exact version without consulting its index; it still does the download, hash check and silent install. This needs winget's `LocalManifestFiles` admin setting, which the worker turns on for that one command and turns back off if it was off before. Windows treats an installer downloaded this way as "from the Internet" and stopped .exe installers (VS Code, Acrobat Reader) behind an "Open File - Security Warning" Run/Cancel box, so the worker sets `SEE_MASK_NOZONECHECKS=1` for that one command to skip the prompt; winget has already checked the installer against the catalog's hash.
+
+**An update that changes nothing is a failure.** The menu passes along the version it expects the update to reach (the newest, or the one picked). If the app is still at its old version afterwards and below that, the step fails with "still at X -- version Y is available but was not applied".
+
 Windows App and Windows Terminal update through the machine-wide path described under "Store-style apps" below, not through the winget client.
 
 Every update logs the installed version before and after ("Version changed: 24.14.0 -> 26.13.1"), so the log states what happened rather than leaving it to winget's output.
@@ -102,6 +106,8 @@ For Windows App and Windows Terminal the installer is found without the winget c
 2. Download the installer and verify the SHA-256. A mismatch fails the step.
 3. For each dependency (VCLibs, Windows App Runtime, UI.Xaml): skip it if the machine already has a new enough version, otherwise fetch it the same way.
 4. Provision the package for all users.
+
+GitHub limits anonymous reads and has answered "429 Too Many Requests" to a single request from the office. A refused read is retried through GitHub's API address and then once more after a wait, and each catalog file is kept in `C:\ProgramData\RWW\AppsDeploy\Cache\Catalog` after its first successful read. If GitHub keeps refusing, the step fails and says so.
 
 Because none of this touches the winget client, it works as SYSTEM and is immune to the winget account problem below. Update uses the same path (and skips when the machine is already current); the version dropdown works for these two as well. Claude is provisioned from Anthropic's own evergreen MSIX URL and updates itself.
 
@@ -160,6 +166,7 @@ Apps installed from `\\svazdfs001\systems$` are tagged "(uses network share)" in
 - **Rescan** — re-detect everything (and re-read versions) on demand.
 - **Per-row Update button with version dropdown, wrench, and versions** — see the sections above.
 - **Site dropdown** on the ConnectWise agent row (inboard of the buttons) — picks which client site the agent binds to. Proceeding with the default "New PCs" still selected asks for confirmation, because installing an agent under the wrong site is an easy mistake. The choice also rides a repair.
+- **Restart needed** — when an installer says the PC must be restarted to finish (seen with an Acrobat Reader update), the step's result line says so, the run ends with a "RESTART NEEDED" line naming the apps, and the progress window's header repeats it. The step still counts as succeeded.
 - **Liveness** — a status dot, an elapsed/last-output ticker, and streamed installer output, so a quiet log never leaves you guessing whether it's alive.
 
 ## Backstage
@@ -171,6 +178,7 @@ WPF can't render on hidden desktops — Backstage gets a black window, full stop
 | App | Notes |
 |---|---|
 | ConnectWise Automate agent | Site MSI + MST transform from the share (the MST binds the site). Detect = LTService. Uninstall = ConnectWise's generic uninstaller, cached at install time. **Each install consumes an Automate seat — retire the old console record. Backstage uninstall cuts your own session.** |
+| SentinelOne Agent | Runs the newest `S1-Install-<version>.exe` from `\\svazdfs001\systems$\Software\SentinelOne EDR\Windows EDR Installer` with no arguments, the same way it is run by hand from the Automate toolbox; it enrols the agent with no input. Do not add the usual `-t <token> -q` switches: this EXE rejects them with a "Command line option syntax error" box. In the Standard and Developer profiles. Detect = the SentinelAgent service or the agent's program folder. **Cannot be uninstalled from this tool**: anti-tamper needs the agent's passphrase from the SentinelOne console, so unchecking it only produces a failed step explaining that. |
 | Cisco Secure Client | VPN module only (Umbrella lapsed). Our prebuilt silent bundle from the share. Detect = profile XML + service *exists* (not running — a stopped service isn't "uninstalled"). |
 | Acrobat Reader / Pro | Same display name in Add/Remove, so both are keyed by ProductCode (Pro = `...FFFF...`, Reader = `...FF00...`). Pro needs no license to install; users sign in on their own profile. |
 | MXAdmin | Downloads from **our own** MX (`randysww.mxvirtual.com`) — each MX serves its matching MXAdmin version. Never use a third-party MX found by search. |
@@ -180,6 +188,7 @@ WPF can't render on hidden desktops — Backstage gets a black window, full stop
 | Claude | Provisioned from Anthropic's evergreen MSIX URL; self-updates, so no Update button. Re-provisioning the same version on a repair is refused by Windows — logged as a warning, not a failure. |
 | VC++ Redistributables | One checkbox = 2010/2012/2013/2015+ × both architectures. Microsoft renamed "2015-2022" to "v14" in new builds; detection accepts both. The version shown is the unified 2015+ x64 runtime. No Update button (custom install); a repair reinstalls all eight. |
 | Office 2021 | Detect string is `*Office LTSC*2021*` — v1's pattern never matched (latent bug). |
+| RPS and Reporting Center Shortcuts | Not software: every `.rdp` file in `\\svazdfs001\systems$\Software\RPS-ReportingCenter` is copied to the Public desktop, so all users of the machine see them. In the Standard and Developer profiles. Counted as installed when the Public desktop has an `RPS*.rdp` and a `Reporting Center*.rdp`. The wrench (repair) re-copies them, which is how to refresh stale shortcuts. Removing them needs no share. |
 | winget itself | Persistent 0x8A15000F under an elevating admin account: sign in to the machine as that account once (see the winget account section). On the signed-in user's own account, source errors self-heal via the five-rung ladder. |
 
 Full details for every app are in the manifest.
@@ -199,7 +208,7 @@ These each cost real debugging time; don't reintroduce them.
 
 ## Status
 
-The roster will keep growing as more roles come up for deployment (new apps = manifest entries, new roles = profiles). All 27 apps proven on real machines except the ConnectWise agent (needs an expendable test box — each install burns a seat).
+The roster will keep growing as more roles come up for deployment (new apps = manifest entries, new roles = profiles). All 29 entries proven on real machines except the ConnectWise agent (needs an expendable test box — each install burns a seat) and the RPS and Reporting Center shortcuts (newly added, tested in simulation only). The SentinelOne install is confirmed: the agent came up online and enrolled about 30 seconds after the step started.
 
 Confirmed on a real machine: the version display, the version dropdown appearing and listing versions, and a default (latest) Node update through the install-over-the-top path.
 
