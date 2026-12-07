@@ -1584,8 +1584,28 @@ $script:AppManifest = @(
             Copy-Item -LiteralPath $msi -Destination $localMsi -Force
             Copy-Item -LiteralPath $mst -Destination $localMst -Force
             $quiet = if ($Context.Interactive) { '' } else { '/qn ' }
-            $code = Invoke-ProcessStep -FilePath 'msiexec.exe' -Arguments "/i `"$localMsi`" TRANSFORMS=`"$localMst`" $quiet/norestart"
-            if ($null -ne $code) { & $Context.Log "msiexec exit code: $code" }
+            # CONFIRMED twice on freshly imaged PCs (Standard profile):
+            # the agent MSI fails with 1603 a few seconds in when it runs
+            # straight after the other installs, and succeeds when run
+            # again by itself minutes later. 1603 alone says nothing, so
+            # each attempt writes a verbose installer log; on a failure
+            # the reason is copied into the run log (the verbose log
+            # itself is deleted -- it would contain the site transform's
+            # server password). A 1603 is then tried once more after a
+            # 90-second wait.
+            $msiLog = Join-Path $Context.StageDir 'Agent_Install-msi.log'
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+                Remove-Item -LiteralPath $msiLog -Force -ErrorAction SilentlyContinue
+                $code = Invoke-ProcessStep -FilePath 'msiexec.exe' -Arguments "/i `"$localMsi`" TRANSFORMS=`"$localMst`" $quiet/norestart /L*v `"$msiLog`""
+                if ($null -ne $code) { & $Context.Log "msiexec exit code: $code" }
+                if ($code -ne 1603) { break }
+                Write-MsiFailureExcerpt -Path $msiLog
+                if ($attempt -eq 1) {
+                    & $Context.Log "The agent installer failed with 1603. This has cleared by itself on a second run before, so waiting 90 seconds and trying once more." 'WARN'
+                    Start-Sleep -Seconds 90
+                }
+            }
+            Remove-Item -LiteralPath $msiLog -Force -ErrorAction SilentlyContinue
 
             # Cache the share's GENERIC uninstaller now, while we have
             # share access, so a later agent removal needs no share or

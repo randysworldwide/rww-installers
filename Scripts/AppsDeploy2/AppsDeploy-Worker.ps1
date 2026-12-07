@@ -632,6 +632,47 @@ function Invoke-WingetFromCatalog {
     }
 }
 
+function Write-MsiFailureExcerpt {
+    # Copies the part of a verbose Windows Installer log that says WHY
+    # an install failed into the run log, then deletes the verbose log.
+    # Exit code 1603 on its own only means 'fatal error'; the reason is
+    # the lines just before the first 'Return value 3'. The verbose log
+    # is not kept and secret-looking lines are skipped, because a
+    # verbose log dumps every property (the Automate site transform
+    # carries the server password).
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { Write-Log "No Windows Installer log was written ($Path)." 'WARN'; return }
+        $lines = @(Get-Content -LiteralPath $Path -ErrorAction Stop)
+        $safe = { param($t) $t -and $t.Trim() -and $t -notmatch '(?i)pass|token|secret|\bkey\b|Property\(' }
+        $out = New-Object System.Collections.Generic.List[string]
+        $hit = -1
+        for ($k = 0; $k -lt $lines.Count; $k++) { if ($lines[$k] -match 'Return value 3') { $hit = $k; break } }
+        if ($hit -ge 0) {
+            $from = [Math]::Max(0, $hit - 15)
+            for ($k = $from; $k -le $hit; $k++) { if (& $safe $lines[$k]) { $out.Add($lines[$k].Trim()) } }
+        }
+        $extra = 0
+        foreach ($l in $lines) {
+            if ($extra -ge 8) { break }
+            if ($l -match 'Error \d{4}\.|returned actual error code|Product: .* -- ') {
+                $t = $l.Trim()
+                if ((& $safe $t) -and -not $out.Contains($t)) { $out.Add($t); $extra++ }
+            }
+        }
+        if ($out.Count -eq 0) {
+            Write-Log "The Windows Installer log has no 'Return value 3' or error lines to show." 'WARN'
+        } else {
+            Write-Log "What Windows Installer recorded around the failure:" 'WARN'
+            foreach ($t in $out) { Write-Log ("  | " + $(if ($t.Length -gt 400) { $t.Substring(0, 400) + ' ...' } else { $t })) 'WARN' }
+        }
+    } catch {
+        Write-Log "Could not read the Windows Installer log: $($_.Exception.Message)" 'WARN'
+    } finally {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-LoggedDownload {
     # Streamed download that logs progress every ~3 seconds, so a long
     # download shows life in the Progress window instead of minutes of
