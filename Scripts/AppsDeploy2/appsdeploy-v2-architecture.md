@@ -177,7 +177,7 @@ WPF can't render on hidden desktops — Backstage gets a black window, full stop
 
 | App | Notes |
 |---|---|
-| ConnectWise Automate agent | Site MSI + MST transform from the share (the MST binds the site). Detect = LTService. Uninstall = ConnectWise's generic uninstaller, cached at install time. **Each install consumes an Automate seat — retire the old console record. Backstage uninstall cuts your own session.** |
+| ConnectWise Automate agent | Site MSI + MST transform from the share (the MST binds the site). Detect = LTService. Uninstall = ConnectWise's generic uninstaller, cached at install time. On freshly imaged PCs the MSI has failed with 1603 when run as part of a full Standard-profile run, then succeeded when run again alone (seen twice; cause not yet known). The install now writes a verbose installer log, copies the lines around the failure into the run log (the verbose log is deleted because it contains the site transform's server password), waits 90 seconds and tries once more. **Each install consumes an Automate seat — retire the old console record. Backstage uninstall cuts your own session.** |
 | SentinelOne Agent | Runs the newest `S1-Install-<version>.exe` from `\\svazdfs001\systems$\Software\SentinelOne EDR\Windows EDR Installer` with no arguments, the same way it is run by hand from the Automate toolbox; it enrols the agent with no input. Do not add the usual `-t <token> -q` switches: this EXE rejects them with a "Command line option syntax error" box. In the Standard and Developer profiles. Detect = the SentinelAgent service or the agent's program folder. **Cannot be uninstalled from this tool**: anti-tamper needs the agent's passphrase from the SentinelOne console, so unchecking it only produces a failed step explaining that. |
 | Cisco Secure Client | VPN module only (Umbrella lapsed). Our prebuilt silent bundle from the share. Detect = profile XML + service *exists* (not running — a stopped service isn't "uninstalled"). |
 | Acrobat Reader / Pro | Same display name in Add/Remove, so both are keyed by ProductCode (Pro = `...FFFF...`, Reader = `...FF00...`). Pro needs no license to install; users sign in on their own profile. |
@@ -208,7 +208,7 @@ These each cost real debugging time; don't reintroduce them.
 
 ## Status
 
-The roster will keep growing as more roles come up for deployment (new apps = manifest entries, new roles = profiles). All 29 entries proven on real machines except the ConnectWise agent (needs an expendable test box — each install burns a seat) and the RPS and Reporting Center shortcuts (newly added, tested in simulation only). The SentinelOne install is confirmed: the agent came up online and enrolled about 30 seconds after the step started.
+The roster will keep growing as more roles come up for deployment (new apps = manifest entries, new roles = profiles). All 29 entries have now installed on real machines, including a full Standard-profile run on a freshly imaged PC (the ConnectWise agent needed a second run there; see its row). The ConnectWise agent uninstall has not been tested.
 
 Confirmed on a real machine: the version display, the version dropdown appearing and listing versions, and a default (latest) Node update through the install-over-the-top path.
 
