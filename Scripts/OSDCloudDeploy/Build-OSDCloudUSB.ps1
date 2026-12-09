@@ -40,7 +40,7 @@ param(
     [switch]$DefinitionsOnly                         # load settings and functions, then stop (used by the window)
 )
 
-$Version = '2.9'
+$Version = '2.12'
 
 # ================================ SETTINGS ====================================
 $Settings = @{

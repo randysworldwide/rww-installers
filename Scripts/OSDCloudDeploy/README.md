@@ -31,6 +31,10 @@ You need: a Windows 10/11 PC, an administrator account, internet, and a USB driv
 6. Pull the USB out: it is ejected automatically when the build finishes (untick *Eject the USB when it is
    finished* to keep it connected).
 
+**Style.** The dropdown at the bottom-left switches the look: RANDYS (the company style, default), RANDYS Dark, or
+Frutiger Aero (the original blue). The choice is remembered on that PC; a PC that has never chosen follows
+the Apps Deploy menu's choice.
+
 **How old is a USB?** Three places show when it was last built or updated: the file
 `USB last updated <date>.txt` at the top of the USB (it also lists what is on it), the drive list in
 the builder window, and the bottom of the deployment dialog. After 30 days (`UpdateAfterDays` in the
@@ -91,6 +95,7 @@ Everything the deployment leaves behind is in **`C:\ProgramData\RWW\OSDCloud`**.
 | Dell Command Update version, or turn BIOS updates off | `SetupComplete\Vendors\Dell.ps1` |
 | Where the Apps Deploy launcher comes from, ADK links, boot drivers, Intel's Wi-Fi page | the `$Settings` block at the top of `Build-OSDCloudUSB.ps1` |
 | How many update attempts before giving up | `$MaxPasses` in `SetupComplete\Install-RPSPostLogon.ps1` |
+| The window's colours and fonts | the `$Themes` tables at the top of `Build-OSDCloudUSB-UI.ps1` (RANDYS, RANDYS Dark, Frutiger Aero - the same three as the Apps Deploy menu; keep the two files in step) |
 | Add an option to the window | a control in the main window's XAML and a line in `$getChoices` (`-UI.ps1`), plus a parameter in the worker's `param()` |
 
 After a change, run the builder and choose **Update it** on each USB. Rules worth knowing:
