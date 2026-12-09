@@ -148,10 +148,88 @@ function Get-AppInstalledVersion {
     } catch { return $null }
 }
 
+# ---------------------------------------------------------------------
+# Install methods. An entry's top-level Install / Update / LatestId are
+# its DEFAULT method (named by MethodName). An entry may also list
+# alternates:
+#     MethodName = 'Google installer'
+#     Methods    = @( @{ Name = 'winget'; Install = @{ ... } } )
+# An alternate overrides any top-level keys it names (Install, Update,
+# Uninstall, Repair, LatestId, VersionSources). The tech picks one on
+# the app's row; nothing switches by itself. Everything that asks 'how
+# is this app installed / updated / what is its newest version' goes
+# through Get-AppEffective, so the answer follows the chosen method:
+# the newest version shown is the one THAT method would install.
+# ---------------------------------------------------------------------
+$script:MethodChoice = @{}
+
+function Get-AppDefaultMethodName {
+    # What to call the entry's default install method on its row: the
+    # entry's own MethodName, else a name worked out from its engine.
+    param([hashtable]$App)
+    if ($App.MethodName) { return [string]$App.MethodName }
+    $spec = $App.Install
+    if ($spec -isnot [hashtable]) { return 'Default' }
+    switch ([string]$spec.Engine) {
+        'Winget' { return 'winget' }
+        'Msi'    { return 'Vendor MSI' }
+        'Odt'    { return 'Office ODT' }
+        default  { if ($spec.NeedsShare) { return 'Network share' } else { return 'Custom' } }
+    }
+}
+
+function Get-AppMethodNames {
+    # Default method's name first, then any alternates. One name means
+    # the entry has no alternates (its dropdown shows greyed out).
+    param([hashtable]$App)
+    $names = @(Get-AppDefaultMethodName $App)
+    foreach ($m in @($App.Methods)) { if ($m) { $names += [string]$m.Name } }
+    return $names
+}
+
+function Set-AppMethodChoice {
+    param([string]$Name, [string]$Method)
+    $script:MethodChoice[$Name] = $Method
+}
+
+function Get-AppMethodChoice {
+    # The chosen ALTERNATE method's name, or '' while the default is in
+    # use (or the app has no alternates).
+    param([string]$Name)
+    $app = $script:AppManifest | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+    if (-not $app -or -not $app.ContainsKey('Methods')) { return '' }
+    $want = [string]$script:MethodChoice[$Name]
+    if ($want -and (@($app.Methods) | Where-Object { [string]$_.Name -eq $want })) { return $want }
+    return ''
+}
+
+function Get-AppEffective {
+    # The entry as the chosen method sees it: a copy with the alternate's
+    # keys laid over the top-level ones. The entry itself when the
+    # default method is in use.
+    param([hashtable]$App)
+    if (-not $App -or $App.ContainsKey('__Effective') -or -not $App.ContainsKey('Methods')) { return $App }
+    $want = Get-AppMethodChoice -Name $App.Name
+    if (-not $want) { return $App }
+    $alt = @($App.Methods) | Where-Object { [string]$_.Name -eq $want } | Select-Object -First 1
+    $eff = @{}
+    foreach ($k in $App.Keys) { $eff[$k] = $App[$k] }
+    # An alternate that installs differently does not inherit the
+    # default method's update path or version source.
+    if ($alt.ContainsKey('Install')) { foreach ($k in @('Update', 'LatestId', 'VersionSources', 'Repair')) { $eff.Remove($k) } }
+    foreach ($k in $alt.Keys) { if ($k -ne 'Name') { $eff[$k] = $alt[$k] } }
+    $eff['__Effective'] = $want
+    return $eff
+}
+
 function Get-AppLatestId {
     # Which winget package id answers 'what is the newest version of
-    # this app?' -- or $null when there is nothing to look up.
+    # this app?' -- or $null when there is nothing to look up. Follows
+    # the chosen install method: the version shown is the one that
+    # method installs, so a method that is not winget shows none unless
+    # the entry names a LatestId for it.
     param([hashtable]$App)
+    $App = Get-AppEffective $App
     if ($App.ContainsKey('LatestId')) {
         # A scriptblock picks the id at run time (e.g. Node.js follows
         # the major version that is installed).
@@ -189,6 +267,7 @@ function Get-AppUpdateId {
     # The winget package id an Update of this app goes to: an explicit
     # Winget Update spec's Id, else the Winget install Id.
     param([hashtable]$App)
+    $App = Get-AppEffective $App
     $id = $null
     if ($App.ContainsKey('Update') -and $App.Update -is [hashtable] -and $App.Update.Engine -eq 'Winget') { $id = $App.Update.Id }
     elseif ($App.Install -is [hashtable] -and $App.Install.Engine -eq 'Winget') { $id = $App.Install.Id }
@@ -201,6 +280,7 @@ function Get-AppVersionSourceIds {
     # dropdown should offer: the update id first, then any extras the
     # entry lists in VersionSources (ids or scriptblocks returning one).
     param([hashtable]$App)
+    $App = Get-AppEffective $App
     $ids = @()
     $main = Get-AppUpdateId $App
     if ($main) { $ids += $main }
@@ -323,6 +403,7 @@ function Test-AppUpdatable {
     # Winget install (which updates via 'winget upgrade' with the same
     # Id). Everything else manages its own updates.
     param([hashtable]$App)
+    $App = Get-AppEffective $App
     return [bool]($App.ContainsKey('Update') -or ($App.Install -is [hashtable] -and $App.Install.Engine -eq 'Winget'))
 }
 
@@ -916,9 +997,20 @@ $script:AppManifest = @(
         Name     = 'Google Chrome'
         Category = 'Browsers'
         VersionOf = @{ Arp = 'Google Chrome*' }
-        # Chrome updates itself; the id is only for showing the newest
-        # version next to the installed one.
-        LatestId  = 'Google.Chrome'
+        # Two install methods. DEFAULT: Google's own Enterprise MSI. It
+        # always delivers Google's current build, and there is no winget
+        # manifest behind it, so no 'latest' version is shown for it
+        # (showing winget's number beside an install that does not come
+        # from winget was misleading). ALTERNATE: winget's Google.Chrome
+        # package -- its manifest version is then the 'latest', and the
+        # row gets an Update button.
+        MethodName = 'Google installer'
+        Methods    = @(
+            # winget's Chrome manifest has lagged Google's evergreen
+            # installer before (hash mismatch on every attempt), which
+            # is why it is the alternate and not the default.
+            @{ Name = 'winget'; Install = @{ Engine = 'Winget'; Id = 'Google.Chrome' } }
+        )
         Detect   = {
             [bool](Get-ItemProperty `
                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -983,6 +1075,7 @@ $script:AppManifest = @(
     }
     @{
         Name     = 'Windows Terminal'
+        MethodName = 'winget catalog'
         Category = 'Utilities'
         VersionOf = @{ Appx = @('Microsoft.WindowsTerminal') }
         LatestId  = 'Microsoft.WindowsTerminal'
@@ -1028,6 +1121,7 @@ $script:AppManifest = @(
     }
     @{
         Name     = 'Windows App'
+        MethodName = 'winget catalog'
         Category = 'Utilities'
         VersionOf = @{ Appx = @('MicrosoftCorporationII.Windows365', 'MicrosoftCorporationII.WindowsApp') }
         LatestId  = 'Microsoft.WindowsApp'
@@ -1140,6 +1234,7 @@ $script:AppManifest = @(
     }
     @{
         Name     = 'Visual C++ Redistributables'
+        MethodName = 'winget'
         Category = 'Runtimes'
         # Shown version = the unified 2015+ runtime (x64), the one that
         # actually moves; the older runtimes are frozen.
@@ -1290,6 +1385,7 @@ $script:AppManifest = @(
     }
     @{
         Name     = 'Claude'
+        MethodName = 'Anthropic MSIX'
         Category = 'Utilities'
         VersionOf = @{ Appx = @('Claude') }
         # Anthropic's official enterprise method, not winget: Claude
@@ -1702,6 +1798,7 @@ $script:AppManifest = @(
     }
     @{
         Name     = 'MXAdmin'
+        MethodName = 'RANDYS MX'
         Category = 'Communications'
         VersionOf = @{ Arp = 'MXAdmin*' }
         # DisplayName confirmed: 'MXAdmin version 19.0.20' (Inno Setup --

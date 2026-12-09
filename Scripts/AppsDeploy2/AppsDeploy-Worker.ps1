@@ -51,6 +51,8 @@
     An Update step may carry "Version" (the exact version to go to) and
     "VersionId" (the winget package id that version is published under);
     without them an update goes to the newest version. It may also
+    carry "Method": the name of an alternate install method from the
+    manifest entry's Methods list, chosen in the menu. It may also
     carry "Expect": the version the menu showed as the result (the
     newest, or the one picked). An update that leaves the app below
     that, with its version unchanged, is a failure.
@@ -1479,6 +1481,12 @@ $i = 0
 foreach ($step in $steps) {
     $i++
     $app = Get-App -Name $step.Name
+    # A step may name an alternate install method (chosen on the app's
+    # row). From here on the app is seen as that method defines it.
+    if ($step.Method) {
+        Set-AppMethodChoice -Name $step.Name -Method ([string]$step.Method)
+        $app = Get-AppEffective $app
+    }
     Write-Machine "::STEP::$i/$($steps.Count)::$($step.Name)::$($step.Action)"
     Write-Log ""
     Write-Log "--- $($step.Name) ($i of $($steps.Count)): $($step.Action) ---"
@@ -1524,6 +1532,7 @@ foreach ($step in $steps) {
     # installation is offered again rather than just failed: the tech
     # answers when the other install is done. An unanswered prompt
     # retries once on its own; a second busy failure after that ends it.
+    if ($app.ContainsKey('__Effective')) { Write-Log "Install method: $($app['__Effective']) (chosen in the menu; the default is '$($app.MethodName)')." }
     $autoRetried = $false
     while ($true) {
         $script:InstallerBusy = $false

@@ -124,74 +124,164 @@ function Wait-WindowClosed {
     # Shows a window MODELESS and pumps a dispatcher frame until it
     # closes. DispatcherTimers keep ticking inside the frame, and the
     # owner window's chrome stays alive (unlike ShowDialog).
-    param([System.Windows.Window]$Window)
+    # -Hold: a hashtable that receives the frame (as .Frame), so a
+    # handler can end the wait WITHOUT closing the window -- the Style
+    # dropdown does this to keep the old window on screen until its
+    # replacement has been drawn.
+    param([System.Windows.Window]$Window, [hashtable]$Hold)
     $frame = New-Object System.Windows.Threading.DispatcherFrame
+    if ($Hold) { $Hold.Frame = $frame }
     $Window.Add_Closed({ $frame.Continue = $false }.GetNewClosure())
     $Window.Show()
     [System.Windows.Threading.Dispatcher]::PushFrame($frame)
 }
 
-# ------------------------- Frutiger Aero chrome -------------------------
-# Shared XAML resource block: sky/aqua gradients, glossy buttons with a
-# white top highlight, soft rounded corners. Vista-era optimism, 2026
-# rendering. Colors live here once so the look stays consistent.
-$script:AeroResources = @'
-    <Window.Resources>
-        <LinearGradientBrush x:Key="AeroSky" StartPoint="0,0" EndPoint="0,1">
-            <GradientStop Color="#FFEAF6FF" Offset="0"/>
-            <GradientStop Color="#FFCFE9FB" Offset="0.45"/>
-            <GradientStop Color="#FFB7DDF6" Offset="1"/>
-        </LinearGradientBrush>
-        <LinearGradientBrush x:Key="AeroBanner" StartPoint="0,0" EndPoint="0,1">
-            <GradientStop Color="#FF6FBDEB" Offset="0"/>
-            <GradientStop Color="#FF2E8BCB" Offset="0.5"/>
-            <GradientStop Color="#FF1C6FAE" Offset="1"/>
-        </LinearGradientBrush>
-        <LinearGradientBrush x:Key="AeroGloss" StartPoint="0,0" EndPoint="0,1">
-            <GradientStop Color="#A8FFFFFF" Offset="0"/>
-            <GradientStop Color="#22FFFFFF" Offset="0.5"/>
-            <GradientStop Color="#00FFFFFF" Offset="0.52"/>
-        </LinearGradientBrush>
-        <Style x:Key="AeroButton" TargetType="Button">
-            <Setter Property="Foreground" Value="#FF0B3B5E"/>
-            <Setter Property="FontFamily" Value="Segoe UI"/>
+# ------------------------------ Styles ------------------------------
+# Three looks, chosen with the Style dropdown at the bottom-left of the
+# menu and remembered per machine:
+#   RANDYS         (default) the RANDYS internal-tool styleguide: white
+#                  cards on light gray, brand-black text, copper primary
+#                  button, brand-orange accent and focus ring.
+#   RANDYS Dark    the styleguide's dark mode (dark brown).
+#   Frutiger Aero  the original sky-blue glossy look.
+# Every color and font the windows use comes from the active style's
+# table below ($script:Th) -- no color is written anywhere else in this
+# file. The XAML resource keys keep their historical 'Aero...' names in
+# both styles so the window markup does not care which one is active.
+$script:Themes = @{
+    'RANDYS' = @{
+        Font = 'Mona Sans, Segoe UI'; MonoFont = 'Monaspace Neon, Cascadia Mono, Consolas'
+        SkyStops    = @(@('#FFF3F4F6', 0), @('#FFF3F4F6', 1))
+        # Brand-orange bar across the top of a white header.
+        BannerStops = @(@('#FFF26122', 0), @('#FFF26122', 0.07), @('#FFFFFFFF', 0.07), @('#FFFFFFFF', 1))
+        GlossStops  = @(@('#00FFFFFF', 0), @('#00FFFFFF', 1))
+        BtnFg = '#FF231F20'; BtnBorder = '#FFD1D5DB'; BtnStops = @('#FFFFFFFF', '#FFFFFFFF', '#FFFFFFFF'); BtnGloss = '#00FFFFFF'
+        BtnHoverBorder = '#FFD1D5DB'; BtnHoverTint = '#14231F20'; BtnWeight = 'Medium'
+        PrimFg = '#FFFFFFFF'; PrimBorder = '#FF8D5835'; PrimStops = @('#FF8D5835', '#FF8D5835', '#FF8D5835'); PrimWeight = 'Medium'
+        TogFg = '#FF231F20'; TogBorder = '#FFD1D5DB'; TogBg = '#FFFFFFFF'; TogOnBg = '#FFF26122'; TogOnBorder = '#FFF26122'; TogOnFg = '#FF231F20'
+        Focus = '#FFF26122'; Radius = '6'
+        HeaderText = '#FF231F20'; HeaderSub = '#FF374151'
+        Base = '#FF231F20'; Text = '#FF231F20'; TextStrong = '#FF231F20'; Muted = '#FF4B5563'; Faint = '#FF6B7280'; CategoryHeader = '#FF231F20'
+        CardBg = '#FFFFFFFF'; CardBorder = '#FFE5E7EB'; CardRadius = '6'; FooterBg = '#FFFFFFFF'
+        LogBg = '#FF231F20'; LogBorder = '#FF423D3C'
+        LogInfo = '#FFF1EEEC'; LogWarn = '#FFFCD34D'; LogError = '#FFF87171'; LogSuccess = '#FF4ADE80'; LogCmd = '#FF93C5FD'
+        PendInstall = '#FF1D4ED8'; PendUninstall = '#FFB91C1C'; PendUpdate = '#FF15803D'; Amber = '#FFB45309'
+        Installed = '#FF15803D'; NotInstalled = '#FF6B7280'
+        PulseRun = '#FF3B82F6'; PulseIdle = '#FF9CA3AF'; PulseGood = '#FF4ADE80'; DoneOk = '#FF16A34A'; DoneFail = '#FFDC2626'
+    }
+    # The styleguide's dark mode: dark brown, never gray or blue-black.
+    # Page is brand black, each level up is a lighter brown, text is a
+    # warm off-white. Status text uses the light end of each status
+    # scale so it stays readable on brown.
+    'RANDYS Dark' = @{
+        Font = 'Mona Sans, Segoe UI'; MonoFont = 'Monaspace Neon, Cascadia Mono, Consolas'
+        SkyStops    = @(@('#FF1B1919', 0), @('#FF1B1919', 1))
+        BannerStops = @(@('#FFF26122', 0), @('#FFF26122', 0.07), @('#FF231F20', 0.07), @('#FF231F20', 1))
+        GlossStops  = @(@('#00FFFFFF', 0), @('#00FFFFFF', 1))
+        BtnFg = '#FFF1EEEC'; BtnBorder = '#FF57514F'; BtnStops = @('#FF2B2727', '#FF2B2727', '#FF2B2727'); BtnGloss = '#00FFFFFF'
+        BtnHoverBorder = '#FF57514F'; BtnHoverTint = '#14FFFFFF'; BtnWeight = 'Medium'
+        PrimFg = '#FFE8DDD4'; PrimBorder = '#FF795034'; PrimStops = @('#FF795034', '#FF795034', '#FF795034'); PrimWeight = 'Medium'
+        TogFg = '#FFF1EEEC'; TogBorder = '#FF57514F'; TogBg = '#FF2B2727'; TogOnBg = '#FFF26122'; TogOnBorder = '#FFF26122'; TogOnFg = '#FF231F20'
+        Focus = '#FFF26122'; Radius = '6'
+        HeaderText = '#FFF1EEEC'; HeaderSub = '#FFD3CECB'
+        Base = '#FFF1EEEC'; Text = '#FFF1EEEC'; TextStrong = '#FFF1EEEC'; Muted = '#FFBCB6B3'; Faint = '#FFA8A19E'; CategoryHeader = '#FFF1EEEC'
+        CardBg = '#FF2B2727'; CardBorder = '#FF423D3C'; CardRadius = '6'; FooterBg = '#FF231F20'
+        LogBg = '#FF1B1919'; LogBorder = '#FF423D3C'
+        LogInfo = '#FFF1EEEC'; LogWarn = '#FFFCD34D'; LogError = '#FFF87171'; LogSuccess = '#FF4ADE80'; LogCmd = '#FF93C5FD'
+        PendInstall = '#FF93C5FD'; PendUninstall = '#FFFCA5A5'; PendUpdate = '#FF86EFAC'; Amber = '#FFFCD34D'
+        Installed = '#FF86EFAC'; NotInstalled = '#FFA8A19E'
+        PulseRun = '#FF3B82F6'; PulseIdle = '#FF9CA3AF'; PulseGood = '#FF4ADE80'; DoneOk = '#FF16A34A'; DoneFail = '#FFDC2626'
+    }
+    'Frutiger Aero' = @{
+        Font = 'Segoe UI'; MonoFont = 'Consolas'
+        SkyStops    = @(@('#FFEAF6FF', 0), @('#FFCFE9FB', 0.45), @('#FFB7DDF6', 1))
+        BannerStops = @(@('#FF6FBDEB', 0), @('#FF2E8BCB', 0.5), @('#FF1C6FAE', 1))
+        GlossStops  = @(@('#A8FFFFFF', 0), @('#22FFFFFF', 0.5), @('#00FFFFFF', 0.52))
+        BtnFg = '#FF0B3B5E'; BtnBorder = '#FF5A9FD0'; BtnStops = @('#FFF4FBFF', '#FFD3ECFB', '#FFA9D8F3'); BtnGloss = '#90FFFFFF'
+        BtnHoverBorder = '#FF2E8BCB'; BtnHoverTint = '#00FFFFFF'; BtnWeight = 'Normal'
+        PrimFg = '#FF0B3B5E'; PrimBorder = '#FF5A9FD0'; PrimStops = @('#FFF4FBFF', '#FFD3ECFB', '#FFA9D8F3'); PrimWeight = 'SemiBold'
+        TogFg = '#FF0B3B5E'; TogBorder = '#FF5A9FD0'; TogBg = '#FFEAF6FF'; TogOnBg = '#FF8BD08B'; TogOnBorder = '#FF3E8E3E'; TogOnFg = '#FF0B3B5E'
+        Focus = '#FF2E8BCB'; Radius = '6'
+        HeaderText = '#FFFFFFFF'; HeaderSub = '#FFE6F4FF'
+        Base = '#FF000000'; Text = '#FF10324C'; TextStrong = '#FF0B3B5E'; Muted = '#FF1C6FAE'; Faint = '#FF7A8FA3'; CategoryHeader = '#FF1C6FAE'
+        CardBg = '#B0FFFFFF'; CardBorder = '#FF9CC9E8'; CardRadius = '8'; FooterBg = '#80FFFFFF'
+        LogBg = '#FF0C1B26'; LogBorder = '#FF2E4A5E'
+        LogInfo = '#FFE8EEF2'; LogWarn = '#FFFFB347'; LogError = '#FFFF6B6B'; LogSuccess = '#FF6FE89B'; LogCmd = '#FF7FC8F8'
+        PendInstall = '#FF1565C0'; PendUninstall = '#FFC62828'; PendUpdate = '#FF00796B'; Amber = '#FFB26A00'
+        Installed = '#FF2E7D32'; NotInstalled = '#FF8A8A8A'
+        PulseRun = '#FF5FA8E8'; PulseIdle = '#FF9FB6C4'; PulseGood = '#FF6FE89B'; DoneOk = '#FF2FBE60'; DoneFail = '#FFE04848'
+    }
+}
+$script:ThemeOrder = @('RANDYS', 'RANDYS Dark', 'Frutiger Aero')
+$script:ThemeFile  = Join-Path $env:ProgramData 'RWW\AppsDeploy\style.txt'
+
+function Set-UiTheme {
+    # Makes one style active: its table becomes $script:Th, the shared
+    # XAML resource block is rebuilt from it, and (with -Save) the choice
+    # is remembered for the next run on this machine.
+    param([string]$Name, [switch]$Save)
+    if (-not $script:Themes.ContainsKey($Name)) { $Name = $script:ThemeOrder[0] }
+    $script:ThemeName = $Name
+    $script:Th = $script:Themes[$Name]
+    $t = $script:Th
+    $script:LevelBrushes = @{ 'INFO' = $t.LogInfo; 'WARN' = $t.LogWarn; 'ERROR' = $t.LogError; 'SUCCESS' = $t.LogSuccess; 'CMD' = $t.LogCmd }
+    $stops = { param($list) (@($list) | ForEach-Object { '<GradientStop Color="{0}" Offset="{1}"/>' -f $_[0], $_[1] }) -join '' }
+    $button = {
+        param($key, $fg, $border, $three, $weight)
+        @"
+        <Style x:Key="$key" TargetType="Button">
+            <Setter Property="Foreground" Value="$fg"/>
+            <Setter Property="FontFamily" Value="$($t.Font)"/>
             <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="$weight"/>
             <Setter Property="Padding" Value="18,6"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Grid>
-                            <Border x:Name="bg" CornerRadius="6" BorderThickness="1" BorderBrush="#FF5A9FD0">
+                            <Border x:Name="bg" CornerRadius="$($t.Radius)" BorderThickness="1" BorderBrush="$border">
                                 <Border.Background>
                                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                        <GradientStop Color="#FFF4FBFF" Offset="0"/>
-                                        <GradientStop Color="#FFD3ECFB" Offset="0.5"/>
-                                        <GradientStop Color="#FFA9D8F3" Offset="1"/>
+                                        <GradientStop Color="$($three[0])" Offset="0"/>
+                                        <GradientStop Color="$($three[1])" Offset="0.5"/>
+                                        <GradientStop Color="$($three[2])" Offset="1"/>
                                     </LinearGradientBrush>
                                 </Border.Background>
                             </Border>
-                            <Border CornerRadius="6,6,3,3" Margin="1,1,1,0" VerticalAlignment="Top" Height="14" Background="#90FFFFFF" IsHitTestVisible="False"/>
+                            <Border CornerRadius="6,6,3,3" Margin="1,1,1,0" VerticalAlignment="Top" Height="14" Background="$($t.BtnGloss)" IsHitTestVisible="False"/>
+                            <Border x:Name="hov" CornerRadius="$($t.Radius)" Background="$($t.BtnHoverTint)" Visibility="Collapsed" IsHitTestVisible="False"/>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bg" Property="BorderBrush" Value="#FF2E8BCB"/>
+                                <Setter TargetName="bg" Property="BorderBrush" Value="$($t.BtnHoverBorder)"/>
+                                <Setter TargetName="hov" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bg" Property="BorderBrush" Value="$($t.Focus)"/>
+                                <Setter TargetName="bg" Property="BorderThickness" Value="2"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.45"/>
+                                <Setter Property="Opacity" Value="0.5"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
-        <Style x:Key="AeroPrimaryButton" TargetType="Button" BasedOn="{StaticResource AeroButton}">
-            <Setter Property="FontWeight" Value="SemiBold"/>
-        </Style>
+"@
+    }
+    $script:AeroResources = @"
+    <Window.Resources>
+        <LinearGradientBrush x:Key="AeroSky" StartPoint="0,0" EndPoint="0,1">$(& $stops $t.SkyStops)</LinearGradientBrush>
+        <LinearGradientBrush x:Key="AeroBanner" StartPoint="0,0" EndPoint="0,1">$(& $stops $t.BannerStops)</LinearGradientBrush>
+        <LinearGradientBrush x:Key="AeroGloss" StartPoint="0,0" EndPoint="0,1">$(& $stops $t.GlossStops)</LinearGradientBrush>
+$(& $button 'AeroButton' $t.BtnFg $t.BtnBorder $t.BtnStops $t.BtnWeight)
+$(& $button 'AeroPrimaryButton' $t.PrimFg $t.PrimBorder $t.PrimStops $t.PrimWeight)
         <Style x:Key="AeroToggle" TargetType="ToggleButton">
-            <Setter Property="Foreground" Value="#FF0B3B5E"/>
-            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="Foreground" Value="$($t.TogFg)"/>
+            <Setter Property="FontFamily" Value="$($t.Font)"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Padding" Value="12,5"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -199,13 +289,18 @@ $script:AeroResources = @'
                 <Setter.Value>
                     <ControlTemplate TargetType="ToggleButton">
                         <Grid>
-                            <Border x:Name="bg" CornerRadius="6" BorderThickness="1" BorderBrush="#FF5A9FD0" Background="#FFEAF6FF"/>
+                            <Border x:Name="bg" CornerRadius="$($t.Radius)" BorderThickness="1" BorderBrush="$($t.TogBorder)" Background="$($t.TogBg)"/>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
                         </Grid>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bg" Property="BorderBrush" Value="$($t.Focus)"/>
+                                <Setter TargetName="bg" Property="BorderThickness" Value="2"/>
+                            </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="bg" Property="Background" Value="#FF8BD08B"/>
-                                <Setter TargetName="bg" Property="BorderBrush" Value="#FF3E8E3E"/>
+                                <Setter TargetName="bg" Property="Background" Value="$($t.TogOnBg)"/>
+                                <Setter TargetName="bg" Property="BorderBrush" Value="$($t.TogOnBorder)"/>
+                                <Setter Property="Foreground" Value="$($t.TogOnFg)"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -213,11 +308,39 @@ $script:AeroResources = @'
             </Setter>
         </Style>
     </Window.Resources>
-'@
+"@
+    if ($Save) {
+        try {
+            $dir = Split-Path -Parent $script:ThemeFile
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -Path $dir -ItemType Directory -Force | Out-Null }
+            Set-Content -LiteralPath $script:ThemeFile -Value $Name -Encoding ASCII
+        } catch {}
+    }
+}
+
+# Start on the style last chosen on this machine; RANDYS otherwise.
+$savedTheme = ''
+try { if (Test-Path -LiteralPath $script:ThemeFile) { $savedTheme = ([string](Get-Content -LiteralPath $script:ThemeFile -TotalCount 1)).Trim() } } catch {}
+Set-UiTheme -Name $savedTheme
+
+# The official RANDYS favicon (favicon-32x32.png from the styleguide,
+# unchanged, base64) -- every window's title-bar and taskbar icon.
+$script:RandysIconB64 = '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'
 
 function New-WindowFromXaml {
     param([string]$Xaml)
-    [Windows.Markup.XamlReader]::Parse($Xaml)
+    $w = [Windows.Markup.XamlReader]::Parse($Xaml)
+    try {
+        if ($w -is [System.Windows.Window]) {
+            $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
+            $bmp.BeginInit()
+            $bmp.StreamSource = New-Object System.IO.MemoryStream (, [Convert]::FromBase64String($script:RandysIconB64))
+            $bmp.CacheOption = 'OnLoad'
+            $bmp.EndInit()
+            $w.Icon = $bmp
+        }
+    } catch {}
+    $w
 }
 
 function Show-AeroDialog {
@@ -235,7 +358,7 @@ function Show-AeroDialog {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="$Title" SizeToContent="Height" Width="470" MinWidth="380"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        FontFamily="Segoe UI" Topmost="True">
+        FontFamily="$($script:Th.Font)" Topmost="True">
 $script:AeroResources
     <Border Background="{StaticResource AeroSky}">
         <Grid>
@@ -246,13 +369,13 @@ $script:AeroResources
             </Grid.RowDefinitions>
             <Border Grid.Row="0" Background="{StaticResource AeroBanner}" Padding="16,10">
                 <Grid>
-                    <TextBlock x:Name="TitleText" Foreground="White" FontSize="15" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="TitleText" Foreground="$($script:Th.HeaderText)" FontSize="15" FontWeight="SemiBold"/>
                     <Border Background="{StaticResource AeroGloss}" IsHitTestVisible="False"/>
                 </Grid>
             </Border>
-            <TextBlock Grid.Row="1" x:Name="MsgText" Margin="18,14,18,4" TextWrapping="Wrap" FontSize="13" Foreground="#FF10324C"/>
+            <TextBlock Grid.Row="1" x:Name="MsgText" Margin="18,14,18,4" TextWrapping="Wrap" FontSize="13" Foreground="$($script:Th.Text)"/>
             <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="14,10,14,14">
-                <TextBlock x:Name="CountdownText" VerticalAlignment="Center" Margin="0,0,14,0" Foreground="#FF1C6FAE" FontSize="12"/>
+                <TextBlock x:Name="CountdownText" VerticalAlignment="Center" Margin="0,0,14,0" Foreground="$($script:Th.Muted)" FontSize="12"/>
                 <Button x:Name="BtnYes" Style="{StaticResource AeroPrimaryButton}" MinWidth="92" Margin="0,0,10,0"/>
                 <Button x:Name="BtnNo"  Style="{StaticResource AeroButton}" MinWidth="92"/>
             </StackPanel>
@@ -382,7 +505,7 @@ function Show-AeroCredentialDialog {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Network share credentials" SizeToContent="Height" Width="470" MinWidth="380"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        FontFamily="Segoe UI" Topmost="True">
+        FontFamily="$($script:Th.Font)" Topmost="True">
 $script:AeroResources
     <Border Background="{StaticResource AeroSky}">
         <Grid>
@@ -395,18 +518,18 @@ $script:AeroResources
             </Grid.RowDefinitions>
             <Border Grid.Row="0" Background="{StaticResource AeroBanner}" Padding="16,10">
                 <Grid>
-                    <TextBlock x:Name="TitleText" Foreground="White" FontSize="15" FontWeight="SemiBold" Text="Network share credentials"/>
+                    <TextBlock x:Name="TitleText" Foreground="$($script:Th.HeaderText)" FontSize="15" FontWeight="SemiBold" Text="Network share credentials"/>
                     <Border Background="{StaticResource AeroGloss}" IsHitTestVisible="False"/>
                 </Grid>
             </Border>
-            <TextBlock Grid.Row="1" x:Name="MsgText" Margin="18,14,18,4" TextWrapping="Wrap" FontSize="13" Foreground="#FF10324C"/>
+            <TextBlock Grid.Row="1" x:Name="MsgText" Margin="18,14,18,4" TextWrapping="Wrap" FontSize="13" Foreground="$($script:Th.Text)"/>
             <StackPanel Grid.Row="2" Margin="18,8,18,0">
-                <TextBlock Text="Username (DOMAIN\username):" FontSize="12" Foreground="#FF10324C" Margin="0,0,0,3"/>
-                <TextBox x:Name="UserBox" FontSize="13" Padding="4,3"/>
+                <TextBlock Text="Username (DOMAIN\username):" FontSize="12" Foreground="$($script:Th.Text)" Margin="0,0,0,3"/>
+                <TextBox x:Name="UserBox" AutomationProperties.Name="Username" FontSize="13" Padding="4,3"/>
             </StackPanel>
             <StackPanel Grid.Row="3" Margin="18,10,18,0">
-                <TextBlock Text="Password:" FontSize="12" Foreground="#FF10324C" Margin="0,0,0,3"/>
-                <PasswordBox x:Name="PassBox" FontSize="13" Padding="4,3"/>
+                <TextBlock Text="Password:" FontSize="12" Foreground="$($script:Th.Text)" Margin="0,0,0,3"/>
+                <PasswordBox x:Name="PassBox" AutomationProperties.Name="Password" FontSize="13" Padding="4,3"/>
             </StackPanel>
             <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="14,16,14,14">
                 <Button x:Name="BtnOk" Style="{StaticResource AeroPrimaryButton}" Content="Connect" MinWidth="100" Margin="0,0,10,0" IsDefault="True"/>
@@ -470,13 +593,8 @@ function Ensure-ShareAccess {
 }
 
 # ----------------------------- Progress -----------------------------
-$script:LevelBrushes = @{
-    'INFO'    = '#FFE8EEF2'   # near-white
-    'WARN'    = '#FFFFB347'   # amber
-    'ERROR'   = '#FFFF6B6B'   # bright-but-not-blinding red
-    'SUCCESS' = '#FF6FE89B'   # bright-but-not-blinding green
-    'CMD'     = '#FF7FC8F8'   # light blue: commands being executed
-}
+# Log line colors come from the active style (Set-UiTheme sets
+# $script:LevelBrushes).
 
 function Show-ProgressWindow {
     # Launches the worker, tails + colorizes the log, handles cancel and
@@ -487,10 +605,20 @@ function Show-ProgressWindow {
         [bool]$Interactive,
         [System.Windows.Window]$OwnerWindow
     )
+    # The active style's colors, as a local so handlers and closures
+    # in this function can read them (they cannot see $script:).
+    $tc = $script:Th
 
     $runStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $logFile  = Join-Path $script:LogDir "AppsDeploy_$runStamp.log"
     $jobFile  = Join-Path $script:LogDir "AppsDeploy_$runStamp.job.json"
+    # A chosen alternate install method rides each step to the worker.
+    foreach ($st in @($Plan)) {
+        if ($st.Action -ne 'Uninstall') {
+            $mth = Get-AppMethodChoice -Name ([string]$st.Name)
+            if ($mth) { $st.Method = $mth }
+        }
+    }
     @{ Interactive = $Interactive; Steps = $Plan } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $jobFile -Encoding UTF8
     $modeNote = if ($LocalTest) { ' -- LOCAL TEST MODE (running the files in ' + $script:AppRoot + ', no GitHub involved)' } else { '' }
     Set-Content -LiteralPath $logFile -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [INFO] Log file: $logFile$modeNote" -Encoding UTF8
@@ -499,7 +627,7 @@ function Show-ProgressWindow {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="RWW Apps Deploy -- Working" Width="980" Height="620" MinWidth="620" MinHeight="400"
-        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI">
+        WindowStartupLocation="CenterOwner" FontFamily="$($script:Th.Font)">
 $script:AeroResources
     <Border Background="{StaticResource AeroSky}">
         <Grid>
@@ -511,16 +639,16 @@ $script:AeroResources
             <Border Grid.Row="0" Background="{StaticResource AeroBanner}" Padding="20,12">
                 <Grid>
                     <StackPanel>
-                        <TextBlock x:Name="HeaderText" Text="Starting..." Foreground="White" FontSize="17" FontWeight="SemiBold"/>
-                        <TextBlock x:Name="SubHeaderText" Foreground="#E6F4FF" FontSize="12" Margin="0,2,0,0" Text=""/>
+                        <TextBlock x:Name="HeaderText" Text="Starting..." Foreground="$($script:Th.HeaderText)" FontSize="17" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="SubHeaderText" Foreground="$($script:Th.HeaderSub)" FontSize="12" Margin="0,2,0,0" Text=""/>
                     </StackPanel>
                     <Border Background="{StaticResource AeroGloss}" IsHitTestVisible="False"/>
                 </Grid>
             </Border>
-            <Border Grid.Row="1" Margin="12,10,12,4" CornerRadius="8" Background="#FF0C1B26" BorderBrush="#FF2E4A5E" BorderThickness="1" Padding="6">
+            <Border Grid.Row="1" Margin="12,10,12,4" CornerRadius="8" Background="$($script:Th.LogBg)" BorderBrush="$($script:Th.LogBorder)" BorderThickness="1" Padding="6">
                 <RichTextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                             FontFamily="Consolas" FontSize="12.5" Foreground="#FFE8EEF2" IsUndoEnabled="False"/>
+                             FontFamily="$($script:Th.MonoFont)" FontSize="12.5" Foreground="$($script:Th.LogInfo)" IsUndoEnabled="False"/>
             </Border>
             <Border Grid.Row="2" Padding="14,8">
                 <Grid>
@@ -529,24 +657,24 @@ $script:AeroResources
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" x:Name="FooterText" FontSize="12" Foreground="#FF1C6FAE" TextWrapping="Wrap" VerticalAlignment="Center"
+                    <TextBlock Grid.Column="0" x:Name="FooterText" FontSize="12" Foreground="$($script:Th.Muted)" TextWrapping="Wrap" VerticalAlignment="Center"
                                Text="Closing this window (X or Alt+F4) cancels the step currently running."/>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
                         <Grid Width="17" Height="17" VerticalAlignment="Center" Margin="0,0,7,0">
                             <Ellipse x:Name="PulseHalo" Opacity="0.5"/>
                             <Ellipse x:Name="PulseDot" Width="11" Height="11"/>
                         </Grid>
-                        <TextBlock x:Name="StatusText" FontSize="12" Foreground="#FF1C6FAE" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StatusText" FontSize="12" Foreground="$($script:Th.Muted)" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" x:Name="CompletePanel" Orientation="Horizontal" Visibility="Collapsed" VerticalAlignment="Center" Margin="14,0,0,0">
-                        <TextBlock x:Name="CdText" FontSize="12" Foreground="#FF1C6FAE" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                        <TextBlock Text="Install or uninstall anything else?" FontSize="13" FontWeight="SemiBold" Foreground="#FF0B3B5E" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <TextBlock x:Name="CdText" FontSize="12" Foreground="$($script:Th.Muted)" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                        <TextBlock Text="Install or uninstall anything else?" FontSize="13" FontWeight="SemiBold" Foreground="$($script:Th.TextStrong)" VerticalAlignment="Center" Margin="0,0,10,0"/>
                         <Button x:Name="BtnMoreYes" Style="{StaticResource AeroPrimaryButton}" Content="Yes" MinWidth="80" Margin="0,0,10,0"/>
                         <Button x:Name="BtnMoreNo" Style="{StaticResource AeroButton}" Content="No" MinWidth="80"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" x:Name="RetryPanel" Orientation="Horizontal" Visibility="Collapsed" VerticalAlignment="Center" Margin="14,0,0,0">
-                        <TextBlock x:Name="RetryCdText" FontSize="12" Foreground="#FF1C6FAE" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                        <TextBlock x:Name="RetryText" Text="Try again?" FontSize="13" FontWeight="SemiBold" Foreground="#FF0B3B5E" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <TextBlock x:Name="RetryCdText" FontSize="12" Foreground="$($script:Th.Muted)" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                        <TextBlock x:Name="RetryText" Text="Try again?" FontSize="13" FontWeight="SemiBold" Foreground="$($script:Th.TextStrong)" VerticalAlignment="Center" Margin="0,0,10,0"/>
                         <Button x:Name="BtnRetryYes" Style="{StaticResource AeroPrimaryButton}" Content="Yes" MinWidth="80" Margin="0,0,10,0"/>
                         <Button x:Name="BtnRetryNo" Style="{StaticResource AeroButton}" Content="No" MinWidth="80"/>
                     </StackPanel>
@@ -611,8 +739,8 @@ $script:AeroResources
     # effect applied to the dot itself blurred its edge (real tech
     # feedback); a stand-alone halo keeps the dot razor sharp.
     $pulseHalo  = $win.FindName('PulseHalo')
-    $pulseBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString('#FF5FA8E8'))
-    $haloBrush  = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString('#FF5FA8E8'))
+    $pulseBrush = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($tc.PulseRun))
+    $haloBrush  = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($tc.PulseRun))
     $haloBlur   = New-Object System.Windows.Media.Effects.BlurEffect
     $haloBlur.Radius = 5
     $pulseDot.Fill    = $pulseBrush
@@ -623,7 +751,7 @@ $script:AeroResources
         $fillProp = [System.Windows.Media.SolidColorBrush]::ColorProperty
         if ($Mode -eq 'working') {
             $anim = New-Object System.Windows.Media.Animation.ColorAnimationUsingKeyFrames
-            foreach ($kf in @(@('#FF5FA8E8', 0.0), @('#FF9FB6C4', 1.0), @('#FF6FE89B', 2.0), @('#FF9FB6C4', 3.0), @('#FF5FA8E8', 4.0))) {
+            foreach ($kf in @(@($tc.PulseRun, 0.0), @($tc.PulseIdle, 1.0), @($tc.PulseGood, 2.0), @($tc.PulseIdle, 3.0), @($tc.PulseRun, 4.0))) {
                 $col = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($kf[0])
                 $kt  = [System.Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromSeconds($kf[1]))
                 [void]$anim.KeyFrames.Add((New-Object System.Windows.Media.Animation.LinearColorKeyFrame($col, $kt)))
@@ -632,7 +760,7 @@ $script:AeroResources
             $pulseBrush.BeginAnimation($fillProp, $anim)
             $haloBrush.BeginAnimation($fillProp, $anim)
         } else {
-            $hex = if ($Mode -eq 'ok') { '#FF2FBE60' } else { '#FFE04848' }
+            $hex = if ($Mode -eq 'ok') { $tc.DoneOk } else { $tc.DoneFail }
             $col = [System.Windows.Media.Color][System.Windows.Media.ColorConverter]::ConvertFromString($hex)
             $pulseBrush.BeginAnimation($fillProp, $null)
             $haloBrush.BeginAnimation($fillProp, $null)
@@ -949,6 +1077,9 @@ $script:AeroResources
 
 # ----------------------------- Selection -----------------------------
 function Show-SelectionWindow {
+    # The active style's colors, as a local so handlers and closures
+    # in this function can read them (they cannot see $script:).
+    $tc = $script:Th
     # The app's main loop lives INSIDE this window: Proceed opens the
     # modeless Progress window over it; on 'repeat' the checkboxes are
     # re-scanned in place and the same window carries on. Returns when
@@ -957,8 +1088,8 @@ function Show-SelectionWindow {
     $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="RWW Apps Deploy" Width="760" Height="640" MinWidth="560" MinHeight="420"
-        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI">
+        Title="RWW Apps Deploy" Width="880" Height="760" MinWidth="560" MinHeight="420"
+        WindowStartupLocation="CenterScreen" FontFamily="$($script:Th.Font)">
 $script:AeroResources
     <Border Background="{StaticResource AeroSky}">
         <Grid>
@@ -970,13 +1101,13 @@ $script:AeroResources
             <Border Grid.Row="0" Background="{StaticResource AeroBanner}" Padding="20,14">
                 <Grid>
                     <StackPanel Margin="0,0,350,0">
-                        <TextBlock Text="RWW Apps Deploy" Foreground="White" FontSize="21" FontWeight="SemiBold"/>
-                        <TextBlock Foreground="#E6F4FF" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"
+                        <TextBlock Text="RWW Apps Deploy" Foreground="$($script:Th.HeaderText)" FontSize="21" FontWeight="SemiBold"/>
+                        <TextBlock Foreground="$($script:Th.HeaderSub)" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"
                                    Text="Checked = installed (or will be). Unchecked = not installed (or will be removed). Boxes start matching this machine's current state."/>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
-                        <TextBlock Text="Profile:" Foreground="White" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <ComboBox x:Name="ProfileCombo" MinWidth="150" FontSize="12" VerticalAlignment="Center" Margin="0,0,10,0"
+                        <TextBlock Text="Profile:" Foreground="$($script:Th.HeaderText)" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <ComboBox x:Name="ProfileCombo" AutomationProperties.Name="Profile" MinWidth="150" FontSize="12" VerticalAlignment="Center" Margin="0,0,10,0"
                                   ToolTip="Pre-selects the apps that make up a machine type. It only CHECKS boxes -- nothing is unchecked, and you can still adjust before Proceed."/>
                         <Button x:Name="BtnRescan" Style="{StaticResource AeroButton}" Content="Rescan" MinWidth="84"
                                 ToolTip="Re-runs every app's detection right now and resets the checkboxes to this machine's current state (clears any pending selections and the profile)."/>
@@ -984,10 +1115,10 @@ $script:AeroResources
                     <Border Background="{StaticResource AeroGloss}" IsHitTestVisible="False"/>
                 </Grid>
             </Border>
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="14,12,14,6">
+            <ScrollViewer x:Name="ListScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="14,12,14,6">
                 <StackPanel x:Name="CategoryPanel"/>
             </ScrollViewer>
-            <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="#FF9CC9E8" Padding="14,10" Background="#80FFFFFF">
+            <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="$($script:Th.CardBorder)" Padding="14,10" Background="$($script:Th.FooterBg)">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -996,8 +1127,13 @@ $script:AeroResources
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="1" x:Name="VerText" FontSize="11.5" Foreground="#FF7A8FA3" VerticalAlignment="Center"/>
-                    <TextBlock Grid.Column="2" x:Name="IdleText" FontSize="12" Foreground="#FF1C6FAE" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,14,0"/>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
+                        <TextBlock Text="Style:" FontSize="11.5" Foreground="$($script:Th.Faint)" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <ComboBox x:Name="StyleCombo" AutomationProperties.Name="Style" Width="118" FontSize="11.5" VerticalAlignment="Center"
+                                  ToolTip="The look of these windows. RANDYS and RANDYS Dark are the company style in light and dark; Frutiger Aero is the original blue look. The choice is remembered on this computer."/>
+                    </StackPanel>
+                    <TextBlock Grid.Column="1" x:Name="VerText" FontSize="11.5" Foreground="$($script:Th.Faint)" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="2" x:Name="IdleText" FontSize="12" Foreground="$($script:Th.Muted)" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,14,0"/>
                     <Button Grid.Column="3" x:Name="BtnQuit" Style="{StaticResource AeroButton}" Content="Cancel" MinWidth="100" Margin="0,0,10,0"/>
                     <Button Grid.Column="4" x:Name="BtnProceed" Style="{StaticResource AeroPrimaryButton}" Content="Proceed" MinWidth="130"/>
                 </Grid>
@@ -1007,6 +1143,24 @@ $script:AeroResources
 </Window>
 "@
     $win = New-WindowFromXaml $xaml
+    # Reopened by the Style dropdown: take over the previous window's
+    # place on screen and everything it knew (see the end of this
+    # function), so the change of style looks like a repaint, with no
+    # rescan and no lost selections.
+    $carryIn = $script:MenuCarry
+    $script:MenuCarry = $null
+    if ($carryIn) {
+        try {
+            $win.WindowStartupLocation = 'Manual'
+            $win.Left = $carryIn.Left; $win.Top = $carryIn.Top
+            $win.Width = $carryIn.Width; $win.Height = $carryIn.Height
+            if ($carryIn.Maximized) { $win.WindowState = 'Maximized' }
+        } catch {}
+        # The previous window is still showing underneath; close it the
+        # moment this one has been drawn.
+        $oldWin = $carryIn.OldWindow
+        if ($oldWin) { $win.Add_ContentRendered({ try { $oldWin.Close() } catch {} }.GetNewClosure()) }
+    }
     $win.Title += $script:TitleSuffix
     $panel  = $win.FindName('CategoryPanel')
     # The old global 'Interactive installers' toggle is gone: per-row
@@ -1041,6 +1195,76 @@ $script:AeroResources
     }
 
     $checkboxes    = @{}
+    $methodButtons = @{}   # app name -> the row's install-method arrow button
+    # Install-method dropdown changed. A plain scriptblock on purpose:
+    # the row's closure only calls this, and everything here resolves
+    # at call time (the later-defined refresh blocks, manifest functions).
+    $applyMethod = {
+        param([string]$mName, [string]$mPick)
+        $mApp = $appsAll | Where-Object { $_.Name -eq $mName } | Select-Object -First 1
+        if (-not $mApp) { return }
+        Set-AppMethodChoice -Name $mName -Method $mPick
+        # The method decides whether this tool can update the app and
+        # which version counts as newest: drop anything queued on the
+        # old method and redraw the row.
+        $updateQueue[$mName] = $false
+        $updateTarget[$mName] = $null
+        $verListState[$mName] = 'none'
+        $verChoices[$mName] = @()
+        $verCombos[$mName].Visibility = 'Collapsed'
+        $mUpd = $updateButtons[$mName]
+        if ($mUpd.IsChecked) { $mUpd.IsChecked = $false }
+        $mUpd.Visibility = if ($baseline[$mName] -and $checkboxes[$mName].IsChecked -and (Test-AppUpdatable $mApp)) { 'Visible' } else { 'Collapsed' }
+        # The arrow button is lit while an alternate method is chosen,
+        # since the button itself shows no text.
+        $mBtnNow = $methodButtons[$mName]
+        if ($mBtnNow) {
+            $mDefault = @(Get-AppMethodNames $mApp)[0]
+            $mAlt = Get-AppMethodChoice -Name $mName
+            $mBtnNow.IsChecked = [bool]$mAlt
+            $mBtnNow.ToolTip = if ($mAlt) { "Install method: $mAlt (the default is $mDefault). Click to change." } else { "Install method: $mDefault (default). Click to change." }
+        }
+        & $refreshVersions
+        & $startLatestLookup
+        & $restartIdle
+    }
+    # The arrow button was clicked: drop a small menu under it listing
+    # the method in use first, then the default, then any others. Built
+    # at click time so it always reflects the current choice.
+    $showMethodMenu = {
+        param([string]$mName)
+        $mApp = $appsAll | Where-Object { $_.Name -eq $mName } | Select-Object -First 1
+        $mBtnNow = $methodButtons[$mName]
+        if (-not $mApp -or -not $mBtnNow) { return }
+        $mNames = @(Get-AppMethodNames $mApp)
+        $mDefault = $mNames[0]
+        $mCur = Get-AppMethodChoice -Name $mName
+        if (-not $mCur) { $mCur = $mDefault }
+        # The click flipped the toggle; put it back to what is true.
+        $mBtnNow.IsChecked = ($mCur -ne $mDefault)
+        $mOrder = @($mCur)
+        if ($mDefault -ne $mCur) { $mOrder += $mDefault }
+        $mRest = @($mNames | Where-Object { $_ -notin $mOrder })
+        $menu = New-Object System.Windows.Controls.ContextMenu
+        $am = $applyMethod   # local copy for the item closures below
+        $appForItem = $mName
+        foreach ($nm in ($mOrder + $mRest)) {
+            if ($mRest.Count -gt 0 -and $nm -eq $mRest[0]) { [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator)) }
+            $tags = @()
+            if ($nm -eq $mCur) { $tags += 'current' }
+            if ($nm -eq $mDefault) { $tags += 'default' }
+            $mi = New-Object System.Windows.Controls.MenuItem
+            $mi.Header = if ($tags.Count -gt 0) { '{0}  ({1})' -f $nm, ($tags -join ', ') } else { $nm }
+            $mi.IsChecked = ($nm -eq $mCur)
+            $pick = $nm
+            $mi.Add_Click({ & $am $appForItem $pick }.GetNewClosure())
+            [void]$menu.Items.Add($mi)
+        }
+        $menu.PlacementTarget = $mBtnNow
+        $menu.Placement = 'Bottom'
+        $menu.IsOpen = $true
+        & $restartIdle
+    }
     $variantSelections = @{}
     $variantCombos = @{}
     # Early local copies of manifest data for scriptblocks invoked from
@@ -1049,6 +1273,29 @@ $script:AeroResources
     $profilesAll = @($script:Profiles)
 
     $profileCombo = $win.FindName('ProfileCombo')
+    # Style dropdown: picking another style ends this window's loop; the
+    # main loop applies the style and draws a new menu window in the
+    # same place with the same state, which then closes this one.
+    $uiFlags = @{ Restyle = '' }
+    $styleCombo = $win.FindName('StyleCombo')
+    foreach ($tn in $script:ThemeOrder) { [void]$styleCombo.Items.Add($tn) }
+    $styleCombo.SelectedItem = $script:ThemeName
+    $styleNow = $script:ThemeName
+    $styleCombo.Add_SelectionChanged({
+        $pickStyle = [string]$styleCombo.SelectedItem
+        if ($pickStyle -and $pickStyle -ne $styleNow) {
+            $uiFlags.Restyle = $pickStyle
+            # Where the window is and how far the list is scrolled, read
+            # while it is still open.
+            $uiFlags.Maximized = ($win.WindowState -eq 'Maximized')
+            $rb0 = $win.RestoreBounds
+            $uiFlags.Left = $rb0.Left; $uiFlags.Top = $rb0.Top; $uiFlags.Width = $rb0.Width; $uiFlags.Height = $rb0.Height
+            $uiFlags.Scroll = $win.FindName('ListScroll').VerticalOffset
+            # End this window's wait but leave it on screen: the new
+            # window closes it once it has drawn itself on top.
+            $uiFlags.Frame.Continue = $false
+        }
+    }.GetNewClosure())
     [void]$profileCombo.Items.Add('(no profile)')
     foreach ($p in $profilesAll) { [void]$profileCombo.Items.Add([string]$p.Name) }
     $profileCombo.SelectedIndex = 0
@@ -1189,13 +1436,13 @@ $script:AeroResources
         $headerTb = New-Object System.Windows.Controls.TextBlock
         $headerTb.Text = $cat
         $headerTb.FontSize = 14; $headerTb.FontWeight = 'SemiBold'
-        $headerTb.Foreground = '#FF1C6FAE'
+        $headerTb.Foreground = $tc.CategoryHeader
         $headerTb.Margin = '2,10,0,4'
         [void]$panel.Children.Add($headerTb)
 
         $card = New-Object System.Windows.Controls.Border
-        $card.Background = '#B0FFFFFF'; $card.CornerRadius = '8'
-        $card.BorderBrush = '#FF9CC9E8'; $card.BorderThickness = '1'
+        $card.Background = $tc.CardBg; $card.CornerRadius = $tc.CardRadius
+        $card.BorderBrush = $tc.CardBorder; $card.BorderThickness = '1'
         $card.Padding = '12,8'
         $inner = New-Object System.Windows.Controls.StackPanel
         $card.Child = $inner
@@ -1209,6 +1456,7 @@ $script:AeroResources
             $cb = New-Object System.Windows.Controls.CheckBox
             $cb.Margin = '2,5'
             $cb.FontSize = 13
+            $cb.Foreground = $tc.Base
             $sp = New-Object System.Windows.Controls.StackPanel
             $sp.Orientation = 'Horizontal'
             $nameTb = New-Object System.Windows.Controls.TextBlock
@@ -1228,7 +1476,7 @@ $script:AeroResources
                 $shareTb = New-Object System.Windows.Controls.TextBlock
                 $shareTb.Text = '  (uses network share)'
                 $shareTb.FontSize = 11
-                $shareTb.Foreground = '#FF7A8FA3'
+                $shareTb.Foreground = $tc.Faint
                 $shareTb.VerticalAlignment = 'Center'
                 [void]$sp.Children.Add($shareTb)
             }
@@ -1244,7 +1492,17 @@ $script:AeroResources
             # aligned, any variant dropdown, the Update toggle, and the
             # wrench at the far right edge.
             $rowGrid = New-Object System.Windows.Controls.Grid
-            foreach ($w in @('*', 'Auto', 'Auto', 'Auto', 'Auto')) {
+            # Columns: checkbox | variant | update version | Update |
+            # wrench | install method. The last three have FIXED widths
+            # so the buttons line up down the window whether or not a
+            # row shows all of them. The install method is at the far
+            # right because it is the control used least.
+            # A row with a variant dropdown (the Automate site) lets its
+            # Update column shrink to nothing while no Update button is
+            # showing, so the dropdown sits beside the wrench and not
+            # stranded mid-row; it slides left again if one appears.
+            $updColWidth = if ($app.ContainsKey('Variants')) { 'Auto' } else { '82' }
+            foreach ($w in @('*', 'Auto', 'Auto', $updColWidth, '44', '34')) {
                 $cd = New-Object System.Windows.Controls.ColumnDefinition
                 $cd.Width = $w
                 [void]$rowGrid.ColumnDefinitions.Add($cd)
@@ -1264,7 +1522,11 @@ $script:AeroResources
             $repBtn = New-Object System.Windows.Controls.Primitives.ToggleButton
             $repIcon = New-Object System.Windows.Shapes.Path
             $repIcon.Data = [System.Windows.Media.Geometry]::Parse($wrenchIconData)
-            $repIcon.Fill = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#FF2B3A46'))
+            # The icon is drawn in the button's own text color, so it
+            # changes with the button (dark on a lit orange toggle).
+            $repBind = New-Object System.Windows.Data.Binding 'Foreground'
+            $repBind.RelativeSource = New-Object System.Windows.Data.RelativeSource ([System.Windows.Data.RelativeSourceMode]::FindAncestor, [System.Windows.Controls.Primitives.ToggleButton], 1)
+            [void]$repIcon.SetBinding([System.Windows.Shapes.Shape]::FillProperty, $repBind)
             $repIcon.Stretch = 'Uniform'
             $repIcon.Width = 16
             $repIcon.Height = 16
@@ -1278,6 +1540,8 @@ $script:AeroResources
             # The wrench always sits at the FAR RIGHT edge of the row
             # (Aaron's layout call); the Update toggle sits right next
             # to it, and any variant dropdown goes inboard of both.
+            $repBtn.HorizontalAlignment = 'Right'
+            [System.Windows.Automation.AutomationProperties]::SetName($repBtn, "Show the installer window or repair $($app.Name)")
             [System.Windows.Controls.Grid]::SetColumn($repBtn, 4)
             [void]$rowGrid.Children.Add($repBtn)
 
@@ -1296,6 +1560,7 @@ $script:AeroResources
             $updBtn.VerticalAlignment = 'Center'
             $updBtn.Visibility = 'Collapsed'
             $updBtn.ToolTip = "Queues an update of this app to the newest version (or to the version you pick in the dropdown that appears). Light the wrench as well to see the vendor's installer window while it updates."
+            $updBtn.HorizontalAlignment = 'Right'
             [System.Windows.Controls.Grid]::SetColumn($updBtn, 3)
             [void]$rowGrid.Children.Add($updBtn)
 
@@ -1309,6 +1574,7 @@ $script:AeroResources
             $verCombo.Visibility = 'Collapsed'
             [void]$verCombo.Items.Add('Latest')
             $verCombo.SelectedIndex = 0
+            [System.Windows.Automation.AutomationProperties]::SetName($verCombo, "Version to update $($app.Name) to")
             [System.Windows.Controls.Grid]::SetColumn($verCombo, 2)
             [void]$rowGrid.Children.Add($verCombo)
             $verCombos[$app.Name] = $verCombo
@@ -1330,10 +1596,55 @@ $script:AeroResources
                     $variantSelections[$comboName] = [string]$combo.SelectedItem
                     & $restartIdle
                 }.GetNewClosure())
+                [System.Windows.Automation.AutomationProperties]::SetName($combo, ('{0} for {1}' -f $app.Variants.Label, $app.Name))
                 [System.Windows.Controls.Grid]::SetColumn($combo, 1)
                 [void]$rowGrid.Children.Add($combo)
                 $variantCombos[$app.Name] = $combo
             }
+            # Install-method button, on EVERY row at the far right: just
+            # a small down arrow. Clicking it drops a menu (the method in
+            # use, the default, then any others). It is lit while an
+            # alternate method is chosen. With no alternates it is greyed
+            # out and disabled, and its tooltip names the method.
+            $mNamesRow = @(Get-AppMethodNames $app)
+            $mBtn = New-Object System.Windows.Controls.Primitives.ToggleButton
+            $mArrow = New-Object System.Windows.Shapes.Path
+            # Lucide 'chevron-down' (24x24 grid, stroke 2, round caps).
+            $mArrow.Data = [System.Windows.Media.Geometry]::Parse('M6,9 L12,15 L18,9')
+            $mBind = New-Object System.Windows.Data.Binding 'Foreground'
+            $mBind.RelativeSource = New-Object System.Windows.Data.RelativeSource ([System.Windows.Data.RelativeSourceMode]::FindAncestor, [System.Windows.Controls.Primitives.ToggleButton], 1)
+            [void]$mArrow.SetBinding([System.Windows.Shapes.Shape]::StrokeProperty, $mBind)
+            $mArrow.StrokeThickness = 2
+            $mArrow.StrokeStartLineCap = 'Round'; $mArrow.StrokeEndLineCap = 'Round'; $mArrow.StrokeLineJoin = 'Round'
+            $mArrow.Width = 12
+            $mArrow.Height = 7
+            $mArrow.Stretch = 'Uniform'
+            $mBtn.Content = $mArrow
+            $mBtn.Style = $win.FindResource('AeroToggle')
+            $mBtn.Padding = '5,6'
+            $mBtn.Margin = '6,2,2,2'
+            $mBtn.VerticalAlignment = 'Center'
+            $mBtn.HorizontalAlignment = 'Right'
+            [System.Windows.Controls.ToolTipService]::SetShowOnDisabled($mBtn, $true)
+            if ($mNamesRow.Count -gt 1) {
+                $mBtn.ToolTip = "Install method: $($mNamesRow[0]) (default). Click to change."
+                # A method chosen before a style change is still in force.
+                $mAltNow = Get-AppMethodChoice -Name $app.Name
+                if ($mAltNow) {
+                    $mBtn.IsChecked = $true
+                    $mBtn.ToolTip = "Install method: $mAltNow (the default is $($mNamesRow[0])). Click to change."
+                }
+                $mBtnName = $app.Name
+                $mBtn.Add_Click({ & $showMethodMenu $mBtnName }.GetNewClosure())
+            } else {
+                $mBtn.IsEnabled = $false
+                $mBtn.Opacity = 0.4
+                $mBtn.ToolTip = "Install method: $($mNamesRow[0]). This is its only install method."
+            }
+            [System.Windows.Automation.AutomationProperties]::SetName($mBtn, "Install method for $($app.Name)")
+            [System.Windows.Controls.Grid]::SetColumn($mBtn, 5)
+            [void]$rowGrid.Children.Add($mBtn)
+            $methodButtons[$app.Name] = $mBtn
             [void]$inner.Children.Add($rowGrid)
             $checkboxes[$app.Name]    = $cb
             $stateLabels[$app.Name]   = $stateTb
@@ -1381,20 +1692,20 @@ $script:AeroResources
                 $verTb.Visibility = if ($verCombo.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' }
                 if ($want -and -not $have) {
                     $pendingTb.Text = if ($wrench) { '  (will be INSTALLED - vendor window shown)' } else { '  (will be INSTALLED)' }
-                    $pendingTb.Foreground = '#FF1565C0'
+                    $pendingTb.Foreground = $tc.PendInstall
                 } elseif (-not $want -and $have) {
                     $pendingTb.Text = if ($wrench) { '  (will be UNINSTALLED - vendor window shown)' } else { '  (will be UNINSTALLED)' }
-                    $pendingTb.Foreground = '#FFC62828'
+                    $pendingTb.Foreground = $tc.PendUninstall
                 } elseif ($want -and $have -and $upd) {
                     # Update + wrench = an update with the vendor window
                     # shown; the wrench alone (below) is a repair.
                     $tgt = $updateTarget[$appName]
                     $toTxt = if ($tgt) { ' to ' + [string]$tgt.Version } else { '' }
                     $pendingTb.Text = if ($wrench) { "  (will be UPDATED$toTxt - vendor window shown)" } else { "  (will be UPDATED$toTxt)" }
-                    $pendingTb.Foreground = '#FF00796B'
+                    $pendingTb.Foreground = $tc.PendUpdate
                 } elseif ($want -and $have -and $wrench) {
                     $pendingTb.Text = '  (will be REPAIRED - vendor window shown)'
-                    $pendingTb.Foreground = '#FFB26A00'
+                    $pendingTb.Foreground = $tc.Amber
                 } else {
                     $pendingTb.Text = ''
                 }
@@ -1453,10 +1764,10 @@ $script:AeroResources
             $lbl = $stateLabels[$name]
             if ($have) {
                 $lbl.Text = if ($iv) { "  (installed $iv)" } else { '  (installed)' }
-                $lbl.Foreground = '#FF2E7D32'
+                $lbl.Foreground = $tc.Installed
             } else {
                 $lbl.Text = '  (not installed)'
-                $lbl.Foreground = '#FF8A8A8A'
+                $lbl.Foreground = $tc.NotInstalled
             }
             $vt = $verLabels[$name]
             $ub = $updateButtons[$name]
@@ -1470,20 +1781,20 @@ $script:AeroResources
                 if ($null -ne $cmp -and $cmp -lt 0) {
                     $newer = $true
                     $vt.Text = "  $arrow $lv available"
-                    $vt.Foreground = '#FFB26A00'
+                    $vt.Foreground = $tc.Amber
                     $vt.FontWeight = 'SemiBold'
                 } elseif ($null -ne $cmp) {
                     $vt.Text = '  (up to date)'
-                    $vt.Foreground = '#FF7A8FA3'
+                    $vt.Foreground = $tc.Faint
                     $vt.FontWeight = 'Normal'
                 } else {
                     $vt.Text = "  (latest $lv)"
-                    $vt.Foreground = '#FF7A8FA3'
+                    $vt.Foreground = $tc.Faint
                     $vt.FontWeight = 'Normal'
                 }
             } else {
                 $vt.Text = "  (latest $lv)"
-                $vt.Foreground = '#FF7A8FA3'
+                $vt.Foreground = $tc.Faint
                 $vt.FontWeight = 'Normal'
             }
             # A newer version makes the row's Update toggle stand out.
@@ -1568,18 +1879,26 @@ $script:AeroResources
     }
 
     $rescan = {
+        # $carry (only on a style change) = the previous window's scan
+        # results, used as-is so nothing is detected again.
+        param($carry)
         # A rescan reflects the machine's real state, so any profile
         # pre-selection is stale -- reset the selector (its handler then
         # re-baselines the boxes, which the scan below re-fills anyway).
         if ($profileCombo.SelectedIndex -ne 0) { $profileCombo.SelectedIndex = 0 }
         # One fresh read of Add/Remove Programs for every app's
         # installed-version lookup in this scan.
-        try { Start-ScanCache } catch {}
+        if (-not $carry) { try { Start-ScanCache } catch {} }
         foreach ($app in $script:AppManifest) {
             $installed = $false
-            try { $installed = [bool](& $app.Detect) } catch {}
+            if ($carry) {
+                $installed = [bool]$carry.Baseline[$app.Name]
+                $installedVer[$app.Name] = $carry.InstalledVer[$app.Name]
+            } else {
+                try { $installed = [bool](& $app.Detect) } catch {}
+                $installedVer[$app.Name] = if ($installed) { Get-AppInstalledVersion -App $app } else { $null }
+            }
             $baseline[$app.Name] = $installed
-            $installedVer[$app.Name] = if ($installed) { Get-AppInstalledVersion -App $app } else { $null }
             $checkboxes[$app.Name].IsChecked = $installed
             # Queued updates clear with the scan, like lit wrenches; the
             # Update toggle shows on installed, update-managed rows.
@@ -1608,7 +1927,27 @@ $script:AeroResources
         # known now (the background lookup refreshes them again later).
         & $refreshVersions
     }
-    & $rescan
+    & $rescan $carryIn
+    if ($carryIn) {
+        # Put back what the tech had set in the previous window: the
+        # newest-version numbers, site choices, ticked boxes, and lit
+        # Update and wrench buttons. (A specific update version picked
+        # in a dropdown goes back to Latest.)
+        foreach ($k in @($carryIn.LatestVer.Keys)) { $latestVer[$k] = $carryIn.LatestVer[$k] }
+        foreach ($n in @($carryIn.Variants.Keys)) {
+            $vc = $variantCombos[$n]
+            if ($vc -and $vc.Items.Contains($carryIn.Variants[$n])) { $vc.SelectedItem = $carryIn.Variants[$n] }
+        }
+        foreach ($n in @($checkboxes.Keys)) {
+            if ($carryIn.Checked.ContainsKey($n)) { $checkboxes[$n].IsChecked = [bool]$carryIn.Checked[$n] }
+        }
+        foreach ($n in @($checkboxes.Keys)) {
+            if ($carryIn.Update[$n] -and $updateButtons[$n].Visibility -eq 'Visible') { $updateButtons[$n].IsChecked = $true }
+            if ($carryIn.Wrench[$n] -and $wrenchButtons[$n].Visibility -eq 'Visible') { $wrenchButtons[$n].IsChecked = $true }
+        }
+        & $refreshVersions
+        try { $win.FindName('ListScroll').ScrollToVerticalOffset([double]$carryIn.Scroll) } catch {}
+    }
     & $restartIdle
     & $startLatestLookup
 
@@ -1843,7 +2182,31 @@ $script:AeroResources
         }
     }.GetNewClosure())
 
-    Wait-WindowClosed -Window $win
+    Wait-WindowClosed -Window $win -Hold $uiFlags
+    # This window is finished: stop its timers so nothing ticks against
+    # it if the menu is about to be redrawn in another style.
+    foreach ($tm in @($idleTimer, $verJobTimer, $latestTimer, $rsTimer)) { try { $tm.Stop() } catch {} }
+    # Safety net: the window this one replaced should already be closed.
+    if ($carryIn -and $carryIn.OldWindow) { try { $carryIn.OldWindow.Close() } catch {} }
+    if ($uiFlags.Restyle) {
+        Set-UiTheme -Name $uiFlags.Restyle -Save
+        # Hand the next window everything this one knew.
+        $carryOut = @{
+            Baseline = $baseline; InstalledVer = $installedVer; LatestVer = $latestVer
+            Checked = @{}; Update = @{}; Wrench = @{}; Variants = @{}
+            Left = $uiFlags.Left; Top = $uiFlags.Top; Width = $uiFlags.Width; Height = $uiFlags.Height
+            Maximized = [bool]$uiFlags.Maximized; Scroll = $uiFlags.Scroll
+            OldWindow = $win
+        }
+        foreach ($n in @($checkboxes.Keys)) {
+            $carryOut.Checked[$n] = [bool]$checkboxes[$n].IsChecked
+            $carryOut.Update[$n]  = [bool]$updateQueue[$n]
+            $carryOut.Wrench[$n]  = [bool]$wrenchQueue[$n]
+        }
+        foreach ($n in @($variantSelections.Keys)) { $carryOut.Variants[$n] = $variantSelections[$n] }
+        $script:MenuCarry = $carryOut
+        $script:ReopenMenu = $true
+    }
 }
 
 # =============================== Main ===============================
@@ -1940,6 +2303,13 @@ function Invoke-ConsoleRun {
     $runStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $logFile  = Join-Path $script:LogDir "AppsDeploy_$runStamp.log"
     $jobFile  = Join-Path $script:LogDir "AppsDeploy_$runStamp.job.json"
+    # A chosen alternate install method rides each step to the worker.
+    foreach ($st in @($Plan)) {
+        if ($st.Action -ne 'Uninstall') {
+            $mth = Get-AppMethodChoice -Name ([string]$st.Name)
+            if ($mth) { $st.Method = $mth }
+        }
+    }
     @{ Interactive = $false; Steps = $Plan } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $jobFile -Encoding UTF8
     $modeNote = if ($LocalTest) { ' -- LOCAL TEST MODE (running the files in ' + $script:AppRoot + ', no GitHub involved)' } else { '' }
     Set-Content -LiteralPath $logFile -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [INFO] Log file: $logFile$modeNote (console mode)" -Encoding UTF8
@@ -2114,6 +2484,11 @@ function Show-ConsoleMenu {
             }
             $extra = ''
             if ($variantSel.ContainsKey($app.Name)) { $extra = ('  [{0}: {1}]' -f $app.Variants.Label, $variantSel[$app.Name]) }
+            $mNames = @(Get-AppMethodNames $app)
+            if ($mNames.Count -gt 1) {
+                $mNow = Get-AppMethodChoice -Name $app.Name
+                $extra += ('  [Method: {0}]' -f $(if ($mNow) { $mNow } else { $mNames[0] }))
+            }
             $pend = ''
             $col = [ConsoleColor]::Gray
             if ($selected[$app.Name] -and -not $baseline[$app.Name]) { $pend = '  << will be INSTALLED'; $col = [ConsoleColor]::Green }
@@ -2126,7 +2501,7 @@ function Show-ConsoleMenu {
             Write-Con ("  {0,3}. {1} {2} {3}{4}{5}" -f $i, $mark, $app.Name, $state, $extra, $pend) $col
         }
         Write-Con ""
-        Write-Con "  Toggle: numbers (e.g. 3 or 3,7,12) | V <num> = choose an app's option (e.g. Automate site)" DarkGray
+        Write-Con "  Toggle: numbers (e.g. 3 or 3,7,12) | V <num> = choose an app's option (Automate site, install method)" DarkGray
         Write-Con "  U <num> = queue an update of that app | E <num> = queue a repair (re-run its installer)" DarkGray
         Write-Con "  F = apply a profile | R = rescan | P = proceed | Q = quit" DarkGray
         $cmd = (Read-Host 'Command').Trim()
@@ -2204,6 +2579,25 @@ function Show-ConsoleMenu {
             $n = [int]$Matches[1]
             if ($n -lt 1 -or $n -gt $ordered.Count) { Write-Con "  No such entry." Yellow; continue }
             $app = $ordered[$n - 1]
+            $mNames = @(Get-AppMethodNames $app)
+            if (-not $app.ContainsKey('Variants') -and $mNames.Count -gt 1) {
+                # Install method: the first entry is the default.
+                for ($p = 0; $p -lt $mNames.Count; $p++) { Write-Con ("  {0}. {1}{2}" -f ($p + 1), $mNames[$p], $(if ($p -eq 0) { '  (default)' } else { '' })) }
+                $pick = (Read-Host "  Install method number (blank cancels)").Trim()
+                if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $mNames.Count) {
+                    Set-AppMethodChoice -Name $app.Name -Method ([string]$mNames[[int]$pick - 1])
+                    # The method decides what can be updated and which
+                    # version is newest: clear a queued update and read
+                    # the newest version for the new method's package.
+                    $updateSel[$app.Name] = $false; $updTarget[$app.Name] = $null
+                    $mLid = Get-AppLatestId $app
+                    if ($mLid -and -not $latest[$mLid]) {
+                        $mLr = Get-WingetLatestVersions -Ids @($mLid)
+                        if ($mLr['__status'] -ne 'failed' -and $mLr[$mLid]) { $latest[$mLid] = $mLr[$mLid] }
+                    }
+                }
+                continue
+            }
             if (-not $app.ContainsKey('Variants')) { Write-Con "  That app has no options to choose." Yellow; continue }
             $choices = @(Get-AppVariantChoices $app)
             for ($p = 0; $p -lt $choices.Count; $p++) { Write-Con ("  {0}. {1}" -f ($p + 1), $choices[$p]) }
@@ -2339,7 +2733,11 @@ try {
     [void][RWW.ConsoleUtil]::FreeConsole()
 } catch {}
 
-Show-SelectionWindow
+# The menu reopens only when the Style dropdown asked for it.
+do {
+    $script:ReopenMenu = $false
+    Show-SelectionWindow
+} while ($script:ReopenMenu)
 
 # Drop any share connection this session established (credentials were
 # never persisted; this just tidies the connection itself).
