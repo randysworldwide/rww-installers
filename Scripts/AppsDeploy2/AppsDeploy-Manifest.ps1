@@ -912,6 +912,7 @@ $script:Profiles = @(
             'ConnectWise Automate Agent',
             'SentinelOne Agent',
             'Office (Microsoft 365)',
+            'Microsoft Teams',
             'ZAC',
             'Google Chrome',
             'Adobe Acrobat Reader',
@@ -934,6 +935,7 @@ $script:Profiles = @(
             'SentinelOne Agent',
             'Office (Microsoft 365)',
             'MXAdmin',
+            'Microsoft Teams',
             'ZAC',
             'Google Chrome',
             'Mozilla Firefox',
@@ -1952,6 +1954,78 @@ $script:AppManifest = @(
             & $Context.Log "SentinelOne is not uninstalled by this tool. It is protected by anti-tamper: remove it from the SentinelOne console (or get the agent's passphrase there and uninstall by hand). Nothing was changed." 'ERROR'
         } }
         Notes     = 'Endpoint protection (EDR). Needed on every PC. Installs from the share and enrols in the RANDYS site; cannot be uninstalled from this tool.'
+    }
+    @{
+        Name     = 'Microsoft Teams'
+        MethodName = 'Microsoft bootstrapper'
+        Category = 'Communications'
+        # The 'new' Teams (work or school), installed the way Microsoft
+        # documents for IT ('Bulk deploy the Microsoft Teams client' on
+        # learn.microsoft.com): teamsbootstrapper.exe, a small Microsoft
+        # tool that downloads the current Teams MSIX and PROVISIONS it,
+        # so every user of the PC gets Teams, including users added
+        # later. The consumer download (MSTeamsSetup.exe) only installs
+        # for the account that runs it, which is no use from
+        # .\administrator or Backstage, so it is not used here.
+        # The bootstrapper always fetches Microsoft's current build and
+        # Teams then updates itself: no 'latest' version, no Update
+        # button.
+        VersionOf = @{ Appx = 'MSTeams' }
+        Detect   = {
+            [bool]((Get-AppxPackage -AllUsers -Name 'MSTeams' -ErrorAction SilentlyContinue) -or
+                   (Get-ProvisionedPackages | Where-Object { $_.DisplayName -eq 'MSTeams' }))
+        }
+        Install   = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            if (-not (Test-Path $Context.StageDir)) { New-Item -Path $Context.StageDir -ItemType Directory -Force | Out-Null }
+            $exe = Join-Path $Context.StageDir 'teamsbootstrapper.exe'
+            try {
+                # Microsoft's permanent link to the current bootstrapper.
+                Invoke-LoggedDownload -Url 'https://go.microsoft.com/fwlink/?linkid=2243204&clcid=0x409' -OutFile $exe
+            } catch {
+                & $Context.Log "Could not download the Teams bootstrapper: $($_.Exception.Message)" 'ERROR'
+                return
+            }
+            # It is about to run elevated: make sure it really is
+            # Microsoft's file.
+            $sig = Get-AuthenticodeSignature -FilePath $exe
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+                & $Context.Log "The downloaded bootstrapper is not validly signed by Microsoft (status: $($sig.Status)) -- not running it." 'ERROR'
+                return
+            }
+            # -p = provision Teams for all users. It prints a one-line
+            # success/failure result, which lands in this log.
+            $code = Invoke-ProcessStep -FilePath $exe -Arguments '-p' -TimeoutSeconds 1800
+            if ($null -ne $code) { & $Context.Log "Teams bootstrapper exit code: $code" }
+        } }
+        Uninstall = @{ Engine = 'Custom'; Script = {
+            param($Context)
+            # -x = Microsoft's de-provision. Then the same sweep the other
+            # packaged apps get, so Teams is gone for every existing user
+            # as well as for new ones.
+            $exe = Join-Path $Context.StageDir 'teamsbootstrapper.exe'
+            if (-not (Test-Path -LiteralPath $exe)) {
+                try {
+                    if (-not (Test-Path $Context.StageDir)) { New-Item -Path $Context.StageDir -ItemType Directory -Force | Out-Null }
+                    Invoke-LoggedDownload -Url 'https://go.microsoft.com/fwlink/?linkid=2243204&clcid=0x409' -OutFile $exe
+                } catch { & $Context.Log "Could not download the Teams bootstrapper ($($_.Exception.Message)); removing the package directly instead." 'WARN' }
+            }
+            if (Test-Path -LiteralPath $exe) {
+                $sig = Get-AuthenticodeSignature -FilePath $exe
+                if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'O=Microsoft Corporation') {
+                    $code = Invoke-ProcessStep -FilePath $exe -Arguments '-x' -TimeoutSeconds 900
+                    if ($null -ne $code) { & $Context.Log "Teams bootstrapper exit code: $code" }
+                } else {
+                    & $Context.Log "The bootstrapper on disk is not validly signed by Microsoft -- not running it; removing the package directly instead." 'WARN'
+                }
+            }
+            Get-Process -Name 'ms-teams' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-AppxPackage -AllUsers -Name 'MSTeams' -ErrorAction SilentlyContinue |
+                Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+            $prov = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'MSTeams' }
+            if ($prov) { $prov | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null }
+        } }
+        Notes     = 'Microsoft Teams (work or school), provisioned for every user of the PC with Microsoft''s own bootstrapper. Updates itself.'
     }
     @{
         Name     = 'RPS and Reporting Center Shortcuts'
