@@ -2028,6 +2028,71 @@ $script:AppManifest = @(
         Notes     = 'Microsoft Teams (work or school), provisioned for every user of the PC with Microsoft''s own bootstrapper. Updates itself.'
     }
     @{
+        Name     = 'FileZilla'
+        Category = 'Utilities'
+        # The FileZilla FTP client. Two install methods.
+        # DEFAULT, 'Network share': RANDYS's own copy of the installer.
+        # FileZilla's project does not allow third-party installers to
+        # download from its servers (it has blocked winget before and
+        # says redistributors must host the file themselves), and its
+        # main download button serves a 'sponsored' installer that
+        # carries bundled offers. So the plain installer is kept on the
+        # share: from filezilla-project.org choose 'Show additional
+        # download options' and save FileZilla_<version>_win64-setup.exe
+        # into the folder below. The newest one there is used.
+        # ALTERNATE, 'winget': the community package, for when it works.
+        # The pattern below matches 'FileZilla 3.x' and the older
+        # 'FileZilla Client 3.x', but not FileZilla Server or Pro.
+        VersionOf = @{ Arp = 'FileZilla [0-9C]*' }
+        Detect   = {
+            [bool](Get-ItemProperty `
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' `
+                -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -like 'FileZilla [0-9C]*' })
+        }
+        Install   = @{ Engine = 'Custom'; NeedsShare = $true; Script = {
+            param($Context)
+            $bases = @(
+                '\\svazdfs001\systems$\Software\FileZilla',
+                '\\10.1.0.5\systems$\Software\FileZilla'
+            )
+            $src = $null
+            foreach ($b in $bases) {
+                if (Test-Path -LiteralPath $b -ErrorAction SilentlyContinue) { $src = $b; break }
+            }
+            if (-not $src) {
+                & $Context.Log "Could not reach the FileZilla folder on the share. Checked: $($bases -join ', ')" 'ERROR'
+                return
+            }
+            # The plain installer only -- never the 'sponsored' build.
+            $installer = @(Get-ChildItem -LiteralPath $src -Filter 'FileZilla_*_win64*setup*.exe' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch '(?i)sponsored' }) |
+                Sort-Object { $m = [regex]::Match($_.BaseName, '\d+(\.\d+)+'); if ($m.Success) { [version]$m.Value } else { [version]'0.0' } } |
+                Select-Object -Last 1
+            if (-not $installer) {
+                & $Context.Log "No plain FileZilla installer (FileZilla_<version>_win64-setup.exe, not a 'sponsored' build) was found in $src. Download it from filezilla-project.org under 'Show additional download options' and save it there." 'ERROR'
+                return
+            }
+            & $Context.Log "Installer: $($installer.Name)"
+            if (-not (Test-Path $Context.StageDir)) { New-Item -Path $Context.StageDir -ItemType Directory -Force | Out-Null }
+            $exe = Join-Path $Context.StageDir $installer.Name
+            Copy-Item -LiteralPath $installer.FullName -Destination $exe -Force
+            # NSIS installer: /S = silent, /user=all = install for every
+            # user of the PC. With the wrench lit the wizard is shown.
+            $instArgs = if ($Context.Interactive) { '' } else { '/S /user=all' }
+            $code = Invoke-ProcessStep -FilePath $exe -Arguments $instArgs -TimeoutSeconds 900
+            if ($null -ne $code) { & $Context.Log "FileZilla installer exit code: $code" }
+        } }
+        MethodName = 'Network share'
+        Methods    = @(
+            @{ Name = 'winget'; Install = @{ Engine = 'Winget'; Id = 'TimKosse.FileZilla.Client' } }
+        )
+        # FileZilla's own registered uninstaller (NSIS, /S).
+        Uninstall = @{ Engine = 'Registry'; DisplayNameLike = 'FileZilla [0-9C]*' }
+        Notes     = 'FTP / SFTP client. Installed from RANDYS''s copy of the plain installer on the share; FileZilla does not let other installers download from its servers.'
+    }
+    @{
         Name     = 'RPS and Reporting Center Shortcuts'
         Category = 'Utilities'
         # Not software: Remote Desktop (.rdp) shortcuts for RPS and the
